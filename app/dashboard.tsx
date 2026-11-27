@@ -174,7 +174,7 @@ export default function Dashboard({ host }: { host: string }) {
     if (typed === null) return;
     const players = typed.split(",").map((p) => p.trim()).filter(Boolean);
     if (players.length === 0) return;
-    run(`players ${w.name}`, `worlds/${w.name}/players`, { players });
+    run(`players ${w.name} → ${players.join(", ")}`, `worlds/${w.name}/players`, { players });
   }
 
   function toggleLogs(name: string) {
