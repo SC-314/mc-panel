@@ -138,7 +138,12 @@ export default function Dashboard({ host }: { host: string }) {
 
   async function create(e: React.FormEvent) {
     e.preventDefault();
-    if (!window.confirm("Rules cannot be changed after creation. Create this world?")) return;
+    if (
+      !window.confirm(
+        "Rules cannot be changed after creation (except the player whitelist). Create this world?",
+      )
+    )
+      return;
     const players = form.players.split(",").map((p) => p.trim()).filter(Boolean);
     const ok = await run(`create ${form.name}`, "worlds", {
       name: form.name,
@@ -158,6 +163,18 @@ export default function Dashboard({ host }: { host: string }) {
       `This permanently deletes "${name}" and its backups.\nType the world name to confirm.`,
     );
     if (typed === name) run(`delete ${name}`, `worlds/${name}/delete`, { confirm: name });
+  }
+
+  function editPlayers(w: World) {
+    const typed = window.prompt(
+      `Whitelist for "${w.name}" (comma separated, replaces the current list).\n` +
+        (isUp(w) ? "The world is running and will restart, kicking everyone online." : ""),
+      w.players.join(", "),
+    );
+    if (typed === null) return;
+    const players = typed.split(",").map((p) => p.trim()).filter(Boolean);
+    if (players.length === 0) return;
+    run(`players ${w.name}`, `worlds/${w.name}/players`, { players });
   }
 
   function toggleLogs(name: string) {
@@ -241,6 +258,9 @@ export default function Dashboard({ host }: { host: string }) {
               >
                 Backup
               </button>
+              <button disabled={busy} onClick={() => editPlayers(w)}>
+                Players
+              </button>
               <button onClick={() => toggleLogs(w.name)}>Logs</button>
               <button className="danger" disabled={busy} onClick={() => del(w.name)}>
                 Delete
@@ -271,7 +291,7 @@ export default function Dashboard({ host }: { host: string }) {
       <form className="card" onSubmit={create}>
         <h2>New world</h2>
         <p className="muted">
-          Rules are fixed at creation. Creative mode and commands are never available.
+          Rules are fixed at creation, except the player whitelist. Creative mode and commands are never available.
           {running >= maxRunning && ` ${maxRunning} worlds are already running; stop one first.`}
         </p>
         <label>
