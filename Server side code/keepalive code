@@ -1,0 +1,25 @@
+sudo bash <<'OUTER'
+cat > /usr/local/bin/keepalive.sh <<'EOF'
+#!/bin/bash
+while true; do
+  timeout 3 sh -c 'while :; do :; done'
+  sleep 7
+done
+EOF
+chmod +x /usr/local/bin/keepalive.sh
+
+cat > /etc/systemd/system/keepalive.service <<'EOF'
+[Unit]
+Description=Oracle idle-reclaim keepalive
+[Service]
+ExecStart=/usr/local/bin/keepalive.sh
+Nice=19
+CPUWeight=1
+Restart=always
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now keepalive
+OUTER

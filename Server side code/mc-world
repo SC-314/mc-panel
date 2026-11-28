@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+"""mc-world: locked-world launcher. Create, lifecycle, update, backup, delete."""
+import argparse
+import hashlib
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+BASE = Path("/srv/mc")              # one folder per world, root-owned
+BACKUP_BASE = Path("/var/backups/mc")
+UNIT_DIR = Path("/etc/systemd/system")
+JAVA = "/usr/bin/java"
+PORT_RANGE = range(25565, 25576)    # 25565-25575
+MAX_RUNNING = 2
+MAX_BACKUPS = 10                    # per world, oldest pruned
+HEAP = "4G"
+MEM_MAX = "5G"                      # systemd hard cap: heap + JVM overhead
+
+NAME_RE = re.compile(r"^[a-z0-9-]{1,24}$")
+PLAYER_RE = re.compile(r"^[A-Za-z0-9_]{3,16}$")
+DIFFICULTIES = ("peaceful", "easy", "normal", "hard")
+
+MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+ALLOWED_HOSTS = {"piston-meta.mojang.com", "piston-data.mojang.com",
+                 "launcher.mojang.com", "api.mojang.com"}
+PROFILE_URL = "https://api.mojang.com/users/profiles/minecraft/"
+
+
+def die(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def require_root():
+    if os.geteuid() != 0:
+        die("must run as root")
+
+
+def detect_distro():
+    """Returns 'ubuntu' or 'oracle'. Anything else is refused."""
+    try:
+        with open("/etc/os-release") as f:
+            info = dict(line.rstrip().split("=", 1) for line in f if "=" in line)
+    except OSError:
+        die("cannot read /etc/os-release")
+    distro = info.get("ID", "").strip('"')
+    if distro == "ubuntu":
+        return "ubuntu"
+    if distro == "ol":
+        return "oracle"
+    die(f"unsupported distro: {distro or 'unknown'}")
+
+
+def valid_name(name):
+    if not NAME_RE.fullmatch(name):
+        die("world name must match ^[a-z0-9-]{1,24}$")
+    return name
+
+
+def world_dir(name):
+    return BASE / valid_name(name)
+
+
+def backup_dir(name):
+    return BACKUP_BASE / valid_name(name)
+
+
+def unit_name(name):
+    return f"mc-{valid_name(name)}.service"
+
+
+def world_names():
+    if not BASE.is_dir():
+        return []
+    return sorted(d.name for d in BASE.iterdir() if d.is_dir())
+
+
+def read_rules(name):
+    try:
+        return json.loads((world_dir(name) / "rules.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def used_ports():
+    """Ports already claimed by existing worlds."""
+    used = set()
+    if BASE.is_dir():
+        for props in BASE.glob("*/server.properties"):
+            for line in props.read_text().splitlines():
+                if line.startswith("server-port="):
+                    try:
+                        used.add(int(line.split("=", 1)[1]))
+                    except ValueError:
+                        pass
+    return used
+
+
+def port_is_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("0.0.0.0", port))
+            return True
+        except OSError:
+            return False
+
+
+def pick_port():
+    taken = used_ports()
+    for port in PORT_RANGE:
+        if port not in taken and port_is_free(port):
+            return port
+    die("no free port in 25565-25575")
+
+
+def parse_players(value):
+    players = [p.strip() for p in value.split(",") if p.strip()]
+    if not players:
+        raise argparse.ArgumentTypeError("at least one player required")
+    for p in players:
+        if not PLAYER_RE.fullmatch(p):
+            raise argparse.ArgumentTypeError(f"invalid player name: {p!r}")
+    return sorted(set(players))
+
+
+# ---------- Mojang ----------
+
+def http_open(url):
+    u = urllib.parse.urlparse(url)
+    if u.scheme != "https" or u.hostname not in ALLOWED_HOSTS:
+        die(f"refusing non-Mojang url: {url}")
+    return urllib.request.urlopen(url, timeout=30)
+
+
+def get_json(url):
+    with http_open(url) as r:
+        return json.load(r)
+
+
+def latest_release(manifest=None):
+    """Newest official release: id, release time, server jar url/sha1/size, Java major."""
+    manifest = manifest or get_json(MANIFEST_URL)
+    rid = manifest["latest"]["release"]
+    entry = next(v for v in manifest["versions"] if v["id"] == rid)
+    meta = get_json(entry["url"])
+    server = meta["downloads"]["server"]
+    return {"id": rid, "released": entry["releaseTime"], "url": server["url"],
+            "sha1": server["sha1"], "size": server["size"],
+            "java": meta["javaVersion"]["majorVersion"]}
+
+
+def parse_time(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def download_jar(info, dest):
+    h, n = hashlib.sha1(), 0
+    with http_open(info["url"]) as r, open(dest, "wb") as f:
+        while chunk := r.read(1 << 20):
+            h.update(chunk)
+            n += len(chunk)
+            f.write(chunk)
+    if n != info["size"] or h.hexdigest() != info["sha1"]:
+        os.unlink(dest)
+        die("jar checksum mismatch")
+
+
+def lookup_player(name):
+    try:
+        data = get_json(PROFILE_URL + urllib.parse.quote(name))
+        raw = data["id"]
+        uuid = f"{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
+        return {"uuid": uuid, "name": data["name"]}
+    except (OSError, KeyError, ValueError):
+        die(f"could not look up player: {name}")
+
+
+def java_major():
+    try:
+        r = subprocess.run([JAVA, "-version"], capture_output=True, text=True)
+    except OSError:
+        die(f"java not found at {JAVA}")
+    m = re.search(r'version "(\d+)', r.stderr)
+    if not m:
+        die("cannot read java version")
+    return int(m.group(1))
+
+
+# ---------- system helpers ----------
+
+def run(*cmd):
+    """Run a fixed command, no shell."""
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} failed: {r.stderr.strip()}")
+
+
+def state(name):
+    r = subprocess.run(["systemctl", "is-active", unit_name(name)],
+                       capture_output=True, text=True)
+    return r.stdout.strip() or "unknown"
+
+
+def is_running(name):
+    return state(name) in ("active", "activating")
+
+
+def running_count():
+    return sum(1 for n in world_names() if is_running(n))
+
+
+def firewall_kind():
+    if shutil.which("firewall-cmd") and subprocess.run(
+            ["firewall-cmd", "--state"], capture_output=True).returncode == 0:
+        return "firewalld"
+    if shutil.which("ufw"):
+        r = subprocess.run(["ufw", "status"], capture_output=True, text=True)
+        if "Status: active" in r.stdout:
+            return "ufw"
+    if shutil.which("iptables"):
+        return "iptables"
+    return "none"
+
+
+def iptables_persist():
+    if shutil.which("netfilter-persistent"):
+        subprocess.run(["netfilter-persistent", "save"], capture_output=True)
+    else:
+        print("warning: netfilter-persistent not installed; firewall rule "
+              "will not survive a reboot", file=sys.stderr)
+
+
+def firewall_open(port):
+    kind = firewall_kind()
+    tail = ["-p", "tcp", "--dport", str(port), "-j", "ACCEPT"]
+    if kind == "firewalld":
+        run("firewall-cmd", "--permanent", f"--add-port={port}/tcp")
+        run("firewall-cmd", "--reload")
+    elif kind == "ufw":
+        run("ufw", "allow", f"{port}/tcp")
+    elif kind == "iptables":
+        if subprocess.run(["iptables", "-C", "INPUT", *tail],
+                          capture_output=True).returncode != 0:
+            run("iptables", "-I", "INPUT", "1", *tail)
+        iptables_persist()
+
+
+def firewall_close(port):
+    """Best effort: never raises."""
+    kind = firewall_kind()
+    tail = ["-p", "tcp", "--dport", str(port), "-j", "ACCEPT"]
+    if kind == "firewalld":
+        subprocess.run(["firewall-cmd", "--permanent", f"--remove-port={port}/tcp"],
+                       capture_output=True)
+        subprocess.run(["firewall-cmd", "--reload"], capture_output=True)
+    elif kind == "ufw":
+        subprocess.run(["ufw", "delete", "allow", f"{port}/tcp"], capture_output=True)
+    elif kind == "iptables":
+        for _ in range(10):
+            if subprocess.run(["iptables", "-C", "INPUT", *tail],
+                              capture_output=True).returncode != 0:
+                break
+            subprocess.run(["iptables", "-D", "INPUT", *tail], capture_output=True)
+        iptables_persist()
+
+
+def teardown(name, user, port):
+    """Best-effort removal of everything a world owns. Used by rollback and delete."""
+    wdir = world_dir(name)
+    unit = unit_name(name)
+    subprocess.run(["systemctl", "stop", unit], capture_output=True)
+    (UNIT_DIR / unit).unlink(missing_ok=True)
+    subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+    subprocess.run(["systemctl", "reset-failed", unit], capture_output=True)
+    if port:
+        firewall_close(port)
+    subprocess.run(["chattr", "-R", "-i", str(wdir)], capture_output=True)
+    shutil.rmtree(wdir, ignore_errors=True)
+    shutil.rmtree(backup_dir(name), ignore_errors=True)   # delete removes backups too
+    subprocess.run(["userdel", user], capture_output=True)
+
+
+# ---------- create ----------
+
+def render_properties(port, difficulty, hardcore):
+    props = {
+        "server-port": port,
+        "difficulty": difficulty,
+        "hardcore": str(hardcore).lower(),
+        "gamemode": "survival",
+        "force-gamemode": "true",
+        "op-permission-level": 1,
+        "enable-rcon": "false",
+        "enable-command-block": "false",
+        "white-list": "true",
+        "enforce-whitelist": "true",
+        "online-mode": "true",
+        "enable-query": "false",
+        "level-name": "world",
+    }
+    return "".join(f"{k}={v}\n" for k, v in props.items())
+
+
+def render_unit(name, user, wdir):
+    return f"""[Unit]
+Description=Minecraft world {name}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={user}
+Group={user}
+WorkingDirectory={wdir}
+ExecStart={JAVA} -Xms1G -Xmx{HEAP} -jar server.jar --nogui
+StandardInput=null
+SuccessExitStatus=0 143
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=120
+MemoryMax={MEM_MAX}
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths={wdir}
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+"""
+
+
+def create_world(args, user, port, info, jar, players):
+    wdir = world_dir(args.name)
+    difficulty = "hard" if args.hardcore else args.difficulty  # vanilla forces hard
+    rules = {
+        "name": args.name,
+        "version": info["id"],
+        "port": port,
+        "difficulty": difficulty,
+        "hardcore": args.hardcore,
+        "players": [p["name"] for p in players],
+        "allow_updates": not args.no_updates,
+        "allow_backups": args.backups,
+    }
+    files = {
+        "server.properties": render_properties(port, difficulty, args.hardcore),
+        "whitelist.json": json.dumps(players, indent=2) + "\n",
+        "ops.json": "[]\n",
+        "eula.txt": "eula=true\n",
+        "rules.json": json.dumps(rules, indent=2) + "\n",
+    }
+    BASE.mkdir(mode=0o755, exist_ok=True)
+    try:
+        run("useradd", "--system", "--user-group", "--no-create-home",
+            "--home-dir", str(wdir), "--shell", "/usr/sbin/nologin", user)
+        wdir.mkdir(mode=0o750)
+        shutil.chown(wdir, user, user)
+        for fname, text in files.items():
+            (wdir / fname).write_text(text)
+        shutil.copyfile(jar, wdir / "server.jar")
+        for fname in [*files, "server.jar"]:
+            os.chmod(wdir / fname, 0o644)           # root-owned, readable by the server
+            run("chattr", "+i", str(wdir / fname))  # immutable
+        (UNIT_DIR / unit_name(args.name)).write_text(render_unit(args.name, user, wdir))
+        run("systemctl", "daemon-reload")
+        firewall_open(port)
+        run("systemctl", "start", unit_name(args.name))
+    except BaseException:
+        teardown(args.name, user, port)
+        raise
+    print(f"created and started {args.name}: user={user} port={port} version={info['id']}")
+
+
+# ---------- lifecycle ----------
+
+def cmd_start(name):
+    if is_running(name):
+        print(f"{name} is already running")
+        return
+    if running_count() >= MAX_RUNNING:
+        die(f"{MAX_RUNNING} worlds already running; stop one first")
+    run("systemctl", "start", unit_name(name))
+    print(f"started {name}")
+
+
+def cmd_stop(name):
+    run("systemctl", "stop", unit_name(name))
+    print(f"stopped {name}")
+
+
+def cmd_restart(name):
+    if is_running(name):
+        run("systemctl", "restart", unit_name(name))
+        print(f"restarted {name}")
+    else:
+        cmd_start(name)
+
+
+def last_backup(name):
+    files = sorted(backup_dir(name).glob(f"{name}-*.tar.gz"))
+    if not files:
+        return "none"
+    return files[-1].name[len(name) + 1:-len(".tar.gz")]
+
+
+def cmd_status(name):
+    rules = read_rules(name)
+    r = subprocess.run(
+        ["systemctl", "show", unit_name(name), "-p", "ActiveState", "-p", "SubState",
+         "-p", "MemoryCurrent", "-p", "ActiveEnterTimestamp"],
+        capture_output=True, text=True)
+    p = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    mem = p.get("MemoryCurrent", "")
+    mem_txt = f"{int(mem) // (1 << 20)} MB" if mem.isdigit() and int(mem) < (1 << 62) else "-"
+    print(f"name:     {name}")
+    print(f"state:    {p.get('ActiveState', '?')} ({p.get('SubState', '?')})")
+    print(f"port:     {rules.get('port', '?')}")
+    print(f"version:  {rules.get('version', '?')}")
+    print(f"memory:   {mem_txt}")
+    print(f"since:    {p.get('ActiveEnterTimestamp') or '-'}")
+    print(f"updates:  {'on' if rules.get('allow_updates') else 'off'}")
+    print(f"backups:  {'on' if rules.get('allow_backups') else 'off'}"
+          f" (last: {last_backup(name)})")
+
+
+def cmd_list():
+    names = world_names()
+    if not names:
+        print("(no worlds)")
+        return
+    for n in names:
+        rules = read_rules(n)
+        print(f"{n:24} {state(n):10} port={rules.get('port', '?')} "
+              f"version={rules.get('version', '?')}")
+
+
+# ---------- backup / update ----------
+
+def snapshot(name):
+    """Write a tar.gz of the world. The server must already be stopped."""
+    wdir = world_dir(name)
+    bdir = backup_dir(name)
+    BACKUP_BASE.mkdir(mode=0o755, parents=True, exist_ok=True)
+    BACKUP_BASE.chmod(0o755)
+    bdir.mkdir(mode=0o755, exist_ok=True)
+    bdir.chmod(0o755)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    final = bdir / f"{name}-{stamp}.tar.gz"
+    tmp = bdir / f".{name}-{stamp}.tmp"
+
+    def as_root(ti):
+        ti.uid = ti.gid = 0
+        ti.uname = ti.gname = "root"
+        return ti
+
+    try:
+        with tarfile.open(tmp, "w:gz") as tar:
+            for item in ("world", "whitelist.json", "rules.json", "server.properties"):
+                path = wdir / item
+                if path.exists():
+                    tar.add(path, arcname=item, filter=as_root)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, final)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    for old in sorted(bdir.glob(f"{name}-*.tar.gz"))[:-MAX_BACKUPS]:
+        old.unlink()
+    return final
+
+
+def cmd_backup(name):
+    if not read_rules(name).get("allow_backups"):
+        die("backups are not enabled for this world")
+    was_running = is_running(name)
+    if was_running:
+        run("systemctl", "stop", unit_name(name))   # consistent copy, no console needed
+    try:
+        path = snapshot(name)
+    finally:
+        if was_running:
+            run("systemctl", "start", unit_name(name))
+    print(f"backup written: {path} ({path.stat().st_size // 1024} KB)")
+
+
+def swap_in(path, writer):
+    """Replace an immutable file: lift the flag, swap atomically, always restore the flag."""
+    tmp = path.with_name(path.name + ".new")
+    run("chattr", "-i", str(path))
+    try:
+        writer(tmp)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+        subprocess.run(["chattr", "+i", str(path)], capture_output=True)
+
+
+def cmd_update(name):
+    rules = read_rules(name)
+    if not rules.get("allow_updates"):
+        die("updates are disabled for this world")
+    current = rules.get("version")
+    try:
+        manifest = get_json(MANIFEST_URL)
+        info = latest_release(manifest)
+    except (OSError, KeyError, StopIteration, ValueError) as e:
+        die(f"mojang lookup failed: {e}")
+    known = {v["id"]: v for v in manifest["versions"]}
+    if current not in known:
+        die(f"current version {current!r} not in Mojang manifest; refusing")
+    if info["id"] == current:
+        print(f"{name} is already on the latest release ({current})")
+        return
+    if parse_time(info["released"]) <= parse_time(known[current]["releaseTime"]):
+        die(f"refusing downgrade: {current} -> {info['id']}")
+    if java_major() < info["java"]:
+        die(f"java {info['java']}+ required, found {java_major()}")
+
+    wdir = world_dir(name)
+    with tempfile.TemporaryDirectory() as tmp:
+        jar = os.path.join(tmp, "server.jar")
+        try:
+            download_jar(info, jar)                 # verified before anything is touched
+        except (OSError, ValueError) as e:
+            die(f"mojang download failed: {e}")
+
+        was_running = is_running(name)
+        if was_running:
+            run("systemctl", "stop", unit_name(name))
+        try:
+            if rules.get("allow_backups"):
+                snapshot(name)
+            swap_in(wdir / "server.jar", lambda t: shutil.copyfile(jar, t))
+            rules["version"] = info["id"]
+            swap_in(wdir / "rules.json",
+                    lambda t: t.write_text(json.dumps(rules, indent=2) + "\n"))
+        finally:
+            if was_running:
+                run("systemctl", "start", unit_name(name))
+    print(f"updated {name}: {current} -> {info['id']}")
+
+
+def cmd_players(name, players):
+    """Replace the whitelist. Touches only whitelist.json and the players field of rules.json."""
+    resolved = [lookup_player(p) for p in players]   # validate with Mojang before changing anything
+    rules = read_rules(name)
+    rules["players"] = [p["name"] for p in resolved]
+    wdir = world_dir(name)
+    was_running = is_running(name)
+    if was_running:
+        run("systemctl", "stop", unit_name(name))    # whitelist is only read at startup
+    try:
+        swap_in(wdir / "whitelist.json",
+                lambda t: t.write_text(json.dumps(resolved, indent=2) + "\n"))
+        swap_in(wdir / "rules.json",
+                lambda t: t.write_text(json.dumps(rules, indent=2) + "\n"))
+    finally:
+        if was_running:
+            run("systemctl", "start", unit_name(name))
+    print(f"whitelist for {name}: {', '.join(rules['players'])}")
+
+
+def cmd_delete(name, yes):
+    wdir = world_dir(name)
+    if wdir.is_symlink():
+        die("refusing to delete a symlink")
+    if not yes and input(f"type '{name}' to delete this world permanently: ") != name:
+        die("aborted")
+    teardown(name, f"mc-{name}", read_rules(name).get("port"))
+    print(f"deleted {name}")
+
+
+# ---------- CLI ----------
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="mc-world")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("create")
+    c.add_argument("name")
+    c.add_argument("--difficulty", choices=DIFFICULTIES, required=True)
+    c.add_argument("--hardcore", action="store_true")
+    c.add_argument("--players", type=parse_players, required=True,
+                   help="comma-separated whitelist")
+    c.add_argument("--no-updates", action="store_true")
+    c.add_argument("--backups", action="store_true")
+
+    sub.add_parser("list")
+    for cmd in ("start", "stop", "restart", "status", "update", "backup"):
+        sub.add_parser(cmd).add_argument("name")
+    pl = sub.add_parser("players")
+    pl.add_argument("name")
+    pl.add_argument("--set", type=parse_players, required=True, dest="players",
+                    help="comma-separated whitelist (replaces the current one)")
+    d = sub.add_parser("delete")
+    d.add_argument("name")
+    d.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
+    require_root()
+    detect_distro()
+
+    if args.cmd == "list":
+        cmd_list()
+        return
+
+    valid_name(args.name)
+
+    if args.cmd == "create":
+        if world_dir(args.name).exists():
+            die("world already exists")
+        user = f"mc-{args.name}"
+        try:
+            pwd.getpwnam(user)
+            die(f"user {user} already exists")
+        except KeyError:
+            pass
+        if running_count() >= MAX_RUNNING:
+            die(f"{MAX_RUNNING} worlds already running; stop one first")
+        players = [lookup_player(p) for p in args.players]
+        port = pick_port()
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = os.path.join(tmp, "server.jar")
+            try:
+                info = latest_release()
+                if java_major() < info["java"]:
+                    die(f"java {info['java']}+ required, found {java_major()}")
+                download_jar(info, jar)
+            except (OSError, KeyError, StopIteration, ValueError) as e:
+                die(f"mojang download failed: {e}")
+            create_world(args, user, port, info, jar, players)
+        return
+
+    if not world_dir(args.name).is_dir():
+        die("no such world")
+
+    if args.cmd == "start":
+        cmd_start(args.name)
+    elif args.cmd == "stop":
+        cmd_stop(args.name)
+    elif args.cmd == "restart":
+        cmd_restart(args.name)
+    elif args.cmd == "status":
+        cmd_status(args.name)
+    elif args.cmd == "update":
+        cmd_update(args.name)
+    elif args.cmd == "backup":
+        cmd_backup(args.name)
+    elif args.cmd == "players":
+        cmd_players(args.name, args.players)
+    elif args.cmd == "delete":
+        cmd_delete(args.name, args.yes)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as e:
+        die(str(e))

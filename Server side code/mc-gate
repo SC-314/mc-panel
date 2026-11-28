@@ -1,0 +1,182 @@
+#!/usr/bin/python3
+"""mc-gate: the only program the API may run as root.
+One JSON request on stdin, one JSON reply on stdout. Fixed schema, no shell."""
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+sys.dont_write_bytecode = True
+MC_WORLD = "/opt/mc-launcher/mc-world"
+LOCK_FILE = "/run/mc-gate.lock"
+MAX_PLAYERS = 10
+
+_loader = importlib.machinery.SourceFileLoader("mcw", MC_WORLD)
+_spec = importlib.util.spec_from_loader("mcw", _loader)
+mcw = importlib.util.module_from_spec(_spec)
+_loader.exec_module(mcw)
+
+ACTIONS = {
+    "list": set(),
+    "info": {"name"},
+    "logs": {"name", "lines"},
+    "create": {"name", "rules"},
+    "players": {"name", "players"},
+    "start": {"name"}, "stop": {"name"}, "restart": {"name"},
+    "update": {"name"}, "backup": {"name"}, "delete": {"name"},
+}
+MUTATING = {"create", "players", "start", "stop", "restart", "update", "backup", "delete"}
+RULE_KEYS = {"difficulty", "hardcore", "players", "allow_updates", "allow_backups"}
+
+
+class Fail(Exception):
+    def __init__(self, msg, code=400):
+        super().__init__(msg)
+        self.code = code
+
+
+def validate(req):
+    if not isinstance(req, dict):
+        raise Fail("request must be an object")
+    action = req.get("action")
+    if not isinstance(action, str) or action not in ACTIONS:
+        raise Fail("unknown action")
+    if set(req) - {"action"} - ACTIONS[action]:
+        raise Fail("unexpected fields")
+    name = req.get("name")
+    if "name" in ACTIONS[action]:
+        if not isinstance(name, str) or not mcw.NAME_RE.fullmatch(name):
+            raise Fail("invalid world name")
+    return action, name
+
+
+def validate_players(players):
+    if not isinstance(players, list) or not 1 <= len(players) <= MAX_PLAYERS:
+        raise Fail(f"players must be a list of 1-{MAX_PLAYERS} names")
+    for p in players:
+        if not isinstance(p, str) or not mcw.PLAYER_RE.fullmatch(p):
+            raise Fail("invalid player name")
+    return players
+
+
+def validate_rules(r):
+    if not isinstance(r, dict) or set(r) != RULE_KEYS:
+        raise Fail("rules must contain exactly: " + ", ".join(sorted(RULE_KEYS)))
+    if not isinstance(r["difficulty"], str) or r["difficulty"] not in mcw.DIFFICULTIES:
+        raise Fail("invalid difficulty")
+    for k in ("hardcore", "allow_updates", "allow_backups"):
+        if not isinstance(r[k], bool):
+            raise Fail(f"{k} must be true or false")
+    validate_players(r["players"])
+    return r
+
+
+def cli(*args):
+    r = subprocess.run([sys.executable, MC_WORLD, *args],
+                       capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        lines = r.stderr.strip().splitlines()
+        msg = lines[-1] if lines else "command failed"
+        raise Fail(msg.removeprefix("error: "), 409)
+    return {"output": r.stdout.strip()}
+
+
+def world_info(name):
+    rules = mcw.read_rules(name)
+    r = subprocess.run(
+        ["systemctl", "show", mcw.unit_name(name), "-p", "ActiveState", "-p", "SubState",
+         "-p", "MemoryCurrent", "-p", "ActiveEnterTimestampMonotonic"],
+        capture_output=True, text=True)
+    p = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    mem = p.get("MemoryCurrent", "")
+    mem_mb = int(mem) // (1 << 20) if mem.isdigit() and int(mem) < (1 << 62) else None
+    mono = p.get("ActiveEnterTimestampMonotonic", "0")
+    active = p.get("ActiveState") == "active"
+    uptime = (int(time.monotonic() - int(mono) / 1e6)
+              if active and mono.isdigit() and int(mono) > 0 else None)
+    stamp = mcw.last_backup(name)
+    last = (None if stamp == "none" else
+            datetime.strptime(stamp, "%Y%m%dT%H%M%SZ")
+            .replace(tzinfo=timezone.utc).isoformat())
+    return {
+        "name": name,
+        "state": p.get("ActiveState", "unknown"),
+        "substate": p.get("SubState", "unknown"),
+        "port": rules.get("port"),
+        "version": rules.get("version"),
+        "difficulty": rules.get("difficulty"),
+        "hardcore": rules.get("hardcore"),
+        "players": rules.get("players", []),
+        "allow_updates": bool(rules.get("allow_updates")),
+        "allow_backups": bool(rules.get("allow_backups")),
+        "memory_mb": mem_mb,
+        "uptime_s": uptime,
+        "last_backup": last,
+    }
+
+
+def world_logs(name, lines):
+    if isinstance(lines, bool) or not isinstance(lines, int) or not 1 <= lines <= 300:
+        raise Fail("lines must be an integer from 1 to 300")
+    r = subprocess.run(["journalctl", "-u", mcw.unit_name(name), "-n", str(lines),
+                        "--no-pager", "-o", "cat"], capture_output=True, text=True)
+    return {"lines": r.stdout.splitlines()[-lines:]}
+
+
+def handle(req):
+    action, name = validate(req)
+    if action == "list":
+        return {"worlds": [world_info(n) for n in mcw.world_names()],
+                "max_running": mcw.MAX_RUNNING}
+    if action == "create":
+        rules = validate_rules(req.get("rules"))
+        args = ["create", name, "--difficulty", rules["difficulty"],
+                "--players", ",".join(rules["players"])]
+        if rules["hardcore"]:
+            args.append("--hardcore")
+        if not rules["allow_updates"]:
+            args.append("--no-updates")
+        if rules["allow_backups"]:
+            args.append("--backups")
+        return cli(*args)
+    if not mcw.world_dir(name).is_dir():
+        raise Fail("no such world", 404)
+    if action == "info":
+        return world_info(name)
+    if action == "logs":
+        return world_logs(name, req.get("lines", 100))
+    if action == "players":
+        return cli("players", name, "--set", ",".join(validate_players(req.get("players"))))
+    if action == "delete":
+        return cli("delete", name, "--yes")
+    return cli(action, name)
+
+
+def main():
+    try:
+        req = json.loads(sys.stdin.read(65536) or "null")
+        if isinstance(req, dict) and req.get("action") in MUTATING:
+            with open(LOCK_FILE, "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                data = handle(req)
+        else:
+            data = handle(req)
+        out = {"ok": True, "data": data}
+    except Fail as e:
+        out = {"ok": False, "error": str(e), "code": e.code}
+    except json.JSONDecodeError:
+        out = {"ok": False, "error": "bad json", "code": 400}
+    except subprocess.TimeoutExpired:
+        out = {"ok": False, "error": "timed out", "code": 504}
+    except (Exception, SystemExit) as e:
+        print(f"mc-gate internal error: {e!r}", file=sys.stderr)
+        out = {"ok": False, "error": "internal error", "code": 500}
+    sys.stdout.write(json.dumps(out) + "\n")
+
+
+if __name__ == "__main__":
+    main()
