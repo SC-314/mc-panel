@@ -279,7 +279,7 @@ def teardown(name, user, port):
     """Best-effort removal of everything a world owns. Used by rollback and delete."""
     wdir = world_dir(name)
     unit = unit_name(name)
-    subprocess.run(["systemctl", "stop", unit], capture_output=True)
+    subprocess.run(["systemctl", "disable", "--now", unit], capture_output=True)
     (UNIT_DIR / unit).unlink(missing_ok=True)
     subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
     subprocess.run(["systemctl", "reset-failed", unit], capture_output=True)
@@ -299,7 +299,7 @@ def render_properties(port, difficulty, hardcore):
         "difficulty": difficulty,
         "hardcore": str(hardcore).lower(),
         "gamemode": "survival",
-        "force-gamemode": "true",
+        "force-gamemode": str(not hardcore).lower(),   # true would revive dead hardcore players
         "op-permission-level": 1,
         "enable-rcon": "false",
         "enable-command-block": "false",
@@ -341,6 +341,9 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
 """
 
 
@@ -379,7 +382,7 @@ def create_world(args, user, port, info, jar, players):
         (UNIT_DIR / unit_name(args.name)).write_text(render_unit(args.name, user, wdir))
         run("systemctl", "daemon-reload")
         firewall_open(port)
-        run("systemctl", "start", unit_name(args.name))
+        run("systemctl", "enable", "--now", unit_name(args.name))
     except BaseException:
         teardown(args.name, user, port)
         raise
@@ -394,12 +397,15 @@ def cmd_start(name):
         return
     if running_count() >= MAX_RUNNING:
         die(f"{MAX_RUNNING} worlds already running; stop one first")
-    run("systemctl", "start", unit_name(name))
+    for other in world_names():               # a crashed world must not also start at boot
+        if not is_running(other):
+            run("systemctl", "disable", unit_name(other))
+    run("systemctl", "enable", "--now", unit_name(name))
     print(f"started {name}")
 
 
 def cmd_stop(name):
-    run("systemctl", "stop", unit_name(name))
+    run("systemctl", "disable", "--now", unit_name(name))
     print(f"stopped {name}")
 
 
@@ -500,7 +506,8 @@ def cmd_backup(name):
 
 def swap_in(path, writer):
     """Replace an immutable file: lift the flag, swap atomically, always restore the flag."""
-    tmp = path.with_name(path.name + ".new")
+    # staged in root-owned BASE (same filesystem), not in the server-writable world folder
+    tmp = BASE / f".{path.parent.name}.{path.name}.new"
     run("chattr", "-i", str(path))
     try:
         writer(tmp)

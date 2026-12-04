@@ -10,6 +10,17 @@ done
 . /etc/os-release
 case "${ID:-}" in ubuntu|ol) ;; *) echo "unsupported distro: ${ID:-unknown}" >&2; exit 1 ;; esac
 
+echo "== java =="
+if [ ! -x /usr/bin/java ]; then
+  if [ "$ID" = ubuntu ]; then
+    apt-get update -y >/dev/null
+    apt-get install -y openjdk-25-jre-headless >/dev/null
+  else
+    dnf install -y java-25-openjdk-headless >/dev/null
+  fi
+fi
+/usr/bin/java -version
+
 echo "== code, user, key, sudoers =="
 id mc-api >/dev/null 2>&1 || useradd --system --user-group --no-create-home \
   --shell /usr/sbin/nologin mc-api
