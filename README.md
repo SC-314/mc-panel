@@ -44,7 +44,7 @@ Each world is created with:
 - **No commands, RCON or command blocks.**
 - **Whitelist only.** Managed through the panel's Players page.
 - **Locked config.** `server.properties` files are made immutable (`chattr +i`) so they can't be edited while running.
-- **No root, no sudo, no console after lockdown.**
+- **No root, no sudo, no extra groups after lockdown.** SSH login as `ubuntu` with your key still works, but that account has no privileges. Root password login and root SSH are disabled, and the Oracle Cloud Agent is removed.
 
 ### Hardcore behaviour
 
@@ -123,6 +123,23 @@ sudo bash lockdown.sh
 - The API key is the only thing protecting the API. Keep it out of the repo.
 - The website's login has a weak rate limit (`TODO`: fix in the website code, which doesn't need root).
 - The `sslip.io` hostname is derived from the public IP. It is not secret.
+
+### Note: the extra `opc` user
+
+On the fresh Ubuntu 24.04 VM, `/etc/passwd` listed two normal users: `ubuntu` and `opc`. `opc` is the default user on Oracle Linux, and Ubuntu images normally don't have it, so its origin is unexplained (`TODO`: confirm what created it, if you find out).
+
+It is handled in two ways:
+
+1. Before lockdown, the account was disabled: `sudo usermod -s /usr/sbin/nologin opc` and `sudo passwd -l opc`.
+2. `lockdown.sh` treats every user with a UID of 1000 or above as a human, so it removes sudo and all extra groups from `opc` as well as `ubuntu`.
+
+If you rebuild the VM, run this before lockdown to see who will be affected:
+
+```bash
+awk -F: '$3>=1000 && $3<60000 {print $1}' /etc/passwd
+```
+
+Anyone unexpected in that list should be investigated first. An unfamiliar key in `/home/<user>/.ssh/authorized_keys` would mean someone else can log in.
 
 ---
 
