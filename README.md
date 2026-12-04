@@ -1,36 +1,145 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Locked-Down Minecraft Worlds
 
-## Getting Started
+A small self-hosted platform for running **tamper-resistant Minecraft worlds** from a web panel. It is built for one purpose: letting people play together on worlds where **nobody, including the host, can cheat**.
 
-First, run the development server:
+> **Status:** personal project, running on an Oracle Cloud free-tier VM.
+> Items marked `TODO` need filling in with details from your own setup.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+---
+
+## Goals
+
+1. **Cheat-resistant by design.** Once the server is locked down, there is no normal way to give yourself creative mode, run commands or edit a world.
+2. **Fair hardcore.** In a hardcore world, dying is permanent. A dead player stays a spectator and cannot be revived by rejoining.
+3. **Easy to run.** Create, start, stop and back up worlds from a website. No terminal needed day to day.
+4. **Cheap.** Runs on a free-tier ARM VM, with a small website hosted on Vercel.
+5. **Hard to undo.** The lockdown deliberately removes the host's own admin access, so the rules can't be quietly bent later.
+
+---
+
+## How it works
+
+```
+Players ──► Minecraft server (VM) ◄── launcher (mc-world)
+                                          ▲
+Browser ──► Website (Vercel) ──HTTPS──► API (VM)
+                  uses MC_API_URL + MC_API_KEY
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+| Part | What it does |
+|---|---|
+| **Website (Vercel)** | The control panel: create worlds, start/stop, manage the whitelist, take backups, spectate dead worlds. |
+| **API (on the VM)** | Receives requests from the website. Protected by a secret key (`MC_API_KEY`). Served over HTTPS at a hostname like `143-47-227-105.sslip.io`. |
+| **`mc-world`** | The launcher. Creates each world, writes its `server.properties`, and starts and stops the Minecraft process. |
+| **`install-api.sh`** | Installs Java if missing, installs the API and launcher, and prints the API address and key. |
+| **`lockdown.sh`** | The final step. Removes admin access to the VM so settings can't be changed afterwards. |
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+---
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Anti-cheat rules
 
-## Learn More
+Each world is created with:
 
-To learn more about Next.js, take a look at the following resources:
+- **No operators.** Nobody can run privileged commands.
+- **No commands, RCON or command blocks.**
+- **Whitelist only.** Managed through the panel's Players page.
+- **Locked config.** `server.properties` files are made immutable (`chattr +i`) so they can't be edited while running.
+- **No root, no sudo, no console after lockdown.**
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+### Hardcore behaviour
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+The launcher sets `force-gamemode` to **off for hardcore worlds** and on for normal worlds.
 
-## Deploy on Vercel
+Why: in hardcore, spectator mode is how Minecraft records that a player is dead. Forcing survival on every join would revive dead players the moment they reconnect.
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+### Known trade-offs
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- **Backup restore is intentionally not offered**, because restoring could bring a dead player back to life.
+- After lockdown, **you cannot fix the server or install a newer Java** without rebuilding the VM.
+- Anyone with access to your **Oracle Cloud account** can replace the VM's disk and remove the lock. Protect that account with a strong password and two-factor login.
+
+---
+
+## Setup
+
+### Requirements
+
+- Oracle Cloud VM: Ubuntu 24.04, ARM (`VM.Standard.A1.Flex`), 2 OCPU, 12 GB RAM
+- A Vercel project for the website
+- An SSH key for the VM
+- `TODO`: any domain or DNS setup, if you replace sslip.io
+
+### 1. Install
+
+```bash
+git clone https://github.com/YOUR_USERNAME/YOUR_REPO.git
+cd YOUR_REPO/"Server side code"
+sudo bash install-api.sh
+```
+
+The script prints an **API address** and an **API key**.
+
+### 2. Connect the website
+
+In Vercel, set:
+
+| Variable | Value |
+|---|---|
+| `MC_API_URL` | The address the installer printed |
+| `MC_API_KEY` | The key the installer printed |
+
+Redeploy the site.
+
+### 3. Test before locking down
+
+Do every one of these. After lockdown they cannot easily be fixed.
+
+- [ ] Create a hardcore world, die, click Spectate, leave and rejoin: you stay a spectator
+- [ ] Run `sudo reboot`: running worlds come back by themselves
+- [ ] Stop a world in the panel, then reboot: it stays stopped
+- [ ] Start a world, change the whitelist in Players: it restarts properly
+- [ ] Create a world with backups on and press Backup: it succeeds
+- [ ] Log in to the website and confirm it controls the server
+
+### 4. Lock down
+
+```bash
+cd ~/YOUR_REPO/"Server side code"
+sudo bash lockdown.sh
+```
+
+---
+
+## Maintenance
+
+- **Server won't respond:** reboot from the Oracle Cloud console (**Compute → Instances → More actions → Reboot**). This works without root on the VM.
+- **Need to change anything on the VM after lockdown:** replace the boot volume with a fresh Ubuntu 24.04 aarch64 image, then repeat setup. This erases all worlds and backups.
+- **Idle reclaim:** Oracle can reclaim idle free-tier VMs. Upgrading to Pay As You Go reduces this risk; check current terms and set a budget alert.
+
+---
+
+## Security notes
+
+- The API key is the only thing protecting the API. Keep it out of the repo.
+- The website's login has a weak rate limit (`TODO`: fix in the website code, which doesn't need root).
+- The `sslip.io` hostname is derived from the public IP. It is not secret.
+
+---
+
+## Project layout
+
+```
+Server side code/
+  mc-world          launcher: creates and runs worlds
+  install-api.sh    installer
+  lockdown.sh       final lockdown
+website/            TODO: Vercel site
+```
+
+---
+
+## Limitations
+
+- One VM, so one machine's worth of players and worlds
+- Written for a specific Oracle setup and not tested elsewhere
+- No backup restore, by design
