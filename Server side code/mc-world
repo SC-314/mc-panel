@@ -30,6 +30,9 @@ MEM_MAX = "5G"                      # systemd hard cap: heap + JVM overhead
 NAME_RE = re.compile(r"^[a-z0-9-]{1,24}$")
 PLAYER_RE = re.compile(r"^[A-Za-z0-9_]{3,16}$")
 DIFFICULTIES = ("peaceful", "easy", "normal", "hard")
+# chosen at creation, never changes:
+#   locked = list is final, editable = list can change, flex = list or open to anyone
+ACCESS_MODES = ("locked", "editable", "flex")
 
 MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 ALLOWED_HOSTS = {"piston-meta.mojang.com", "piston-data.mojang.com",
@@ -293,7 +296,7 @@ def teardown(name, user, port):
 
 # ---------- create ----------
 
-def render_properties(port, difficulty, hardcore):
+def render_properties(port, difficulty, hardcore, open_join):
     props = {
         "server-port": port,
         "difficulty": difficulty,
@@ -303,8 +306,8 @@ def render_properties(port, difficulty, hardcore):
         "op-permission-level": 1,
         "enable-rcon": "false",
         "enable-command-block": "false",
-        "white-list": "true",
-        "enforce-whitelist": "true",
+        "white-list": str(not open_join).lower(),
+        "enforce-whitelist": str(not open_join).lower(),
         "online-mode": "true",
         "enable-query": "false",
         "level-name": "world",
@@ -357,11 +360,13 @@ def create_world(args, user, port, info, jar, players):
         "difficulty": difficulty,
         "hardcore": args.hardcore,
         "players": [p["name"] for p in players],
+        "access": args.access,
+        "open": args.open,
         "allow_updates": not args.no_updates,
         "allow_backups": args.backups,
     }
     files = {
-        "server.properties": render_properties(port, difficulty, args.hardcore),
+        "server.properties": render_properties(port, difficulty, args.hardcore, args.open),
         "whitelist.json": json.dumps(players, indent=2) + "\n",
         "ops.json": "[]\n",
         "eula.txt": "eula=true\n",
@@ -567,6 +572,8 @@ def cmd_players(name, players):
     """Replace the whitelist. Touches only whitelist.json and the players field of rules.json."""
     resolved = [lookup_player(p) for p in players]   # validate with Mojang before changing anything
     rules = read_rules(name)
+    if rules.get("access", "editable") == "locked":
+        die("the player list of this world is locked")
     rules["players"] = [p["name"] for p in resolved]
     wdir = world_dir(name)
     was_running = is_running(name)
@@ -581,6 +588,32 @@ def cmd_players(name, players):
         if was_running:
             run("systemctl", "start", unit_name(name))
     print(f"whitelist for {name}: {', '.join(rules['players'])}")
+
+
+def cmd_access(name, open_join):
+    """Flex worlds only: switch between the player list and open to anyone."""
+    rules = read_rules(name)
+    if rules.get("access") != "flex":
+        die("this world cannot be switched between open and listed")
+    rules["open"] = open_join
+    wdir = world_dir(name)
+    lines = (wdir / "server.properties").read_text().splitlines()
+    value = str(not open_join).lower()
+    props = "".join(
+        (f"{line.split('=', 1)[0]}={value}" if line.split("=", 1)[0]
+         in ("white-list", "enforce-whitelist") else line) + "\n"
+        for line in lines)
+    was_running = is_running(name)
+    if was_running:
+        run("systemctl", "stop", unit_name(name))    # settings are only read at startup
+    try:
+        swap_in(wdir / "server.properties", lambda t: t.write_text(props))
+        swap_in(wdir / "rules.json",
+                lambda t: t.write_text(json.dumps(rules, indent=2) + "\n"))
+    finally:
+        if was_running:
+            run("systemctl", "start", unit_name(name))
+    print(f"{name} is now {'open to anyone' if open_join else 'listed players only'}")
 
 
 def cmd_delete(name, yes):
@@ -605,6 +638,8 @@ def build_parser():
     c.add_argument("--hardcore", action="store_true")
     c.add_argument("--players", type=parse_players, required=True,
                    help="comma-separated whitelist")
+    c.add_argument("--access", choices=ACCESS_MODES, default="editable")
+    c.add_argument("--open", action="store_true", help="start open to anyone (flex only)")
     c.add_argument("--no-updates", action="store_true")
     c.add_argument("--backups", action="store_true")
 
@@ -615,6 +650,11 @@ def build_parser():
     pl.add_argument("name")
     pl.add_argument("--set", type=parse_players, required=True, dest="players",
                     help="comma-separated whitelist (replaces the current one)")
+    ac = sub.add_parser("access")
+    ac.add_argument("name")
+    mode = ac.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--open", action="store_true")
+    mode.add_argument("--listed", action="store_true")
     d = sub.add_parser("delete")
     d.add_argument("name")
     d.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
@@ -641,6 +681,8 @@ def main():
             die(f"user {user} already exists")
         except KeyError:
             pass
+        if args.open and args.access != "flex":
+            die("only a flex world can be open to anyone")
         if running_count() >= MAX_RUNNING:
             die(f"{MAX_RUNNING} worlds already running; stop one first")
         players = [lookup_player(p) for p in args.players]
@@ -674,6 +716,8 @@ def main():
         cmd_backup(args.name)
     elif args.cmd == "players":
         cmd_players(args.name, args.players)
+    elif args.cmd == "access":
+        cmd_access(args.name, args.open)
     elif args.cmd == "delete":
         cmd_delete(args.name, args.yes)
 

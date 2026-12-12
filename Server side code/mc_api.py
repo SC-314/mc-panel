@@ -29,7 +29,7 @@ if len(KEY) < 40:
 
 WORLD_RE = re.compile(r"^/v1/worlds/([a-z0-9-]{1,24})(?:/([a-z]+))?$")
 JOB_RE = re.compile(r"^/v1/jobs/([0-9a-f]{32})$")
-POST_ACTIONS = {"start", "stop", "restart", "update", "backup", "delete", "players"}
+POST_ACTIONS = {"start", "stop", "restart", "update", "backup", "delete", "players", "access"}
 
 
 class Limiter:
@@ -226,6 +226,8 @@ class Handler(BaseHTTPRequestHandler):
                 req = {"action": action, "name": name}
                 if action == "players":
                     req["players"] = body.get("players")
+                if action == "access":
+                    req["open"] = body.get("open")
         if req is None:
             return self.send(404, {"error": "not found"})
         job_id = submit(req)

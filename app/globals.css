@@ -24,3 +24,12 @@ button.danger { background:var(--bad); }
 .muted { color:var(--muted); margin:0; } .error { color:var(--bad); margin:0; }
 .logs { background:#0a0c10; border:1px solid var(--line); border-radius:6px; padding:10px; max-height:260px; overflow:auto; font:12px/1.4 ui-monospace, monospace; white-space:pre-wrap; margin:0; }
 .activity { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:6px; }
+.segmented { display:flex; border:0; margin:0; padding:0; }
+.segmented legend { color:var(--muted); font-size:13px; margin-bottom:4px; padding:0; }
+.segmented label { flex:1; position:relative; }
+.segmented input { position:absolute; opacity:0; }
+.segmented span { display:block; text-align:center; padding:8px; border:1px solid var(--line); margin-left:-1px; color:var(--text); cursor:pointer; }
+.segmented label:first-of-type span { border-radius:6px 0 0 6px; }
+.segmented label:last-of-type span { border-radius:0 6px 6px 0; }
+.segmented input:checked + span { background:var(--accent); color:#fff; }
+.segmented input:focus-visible + span { outline:2px solid var(--text); }

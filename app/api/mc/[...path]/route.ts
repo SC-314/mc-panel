@@ -12,7 +12,7 @@ const GET_ROUTES = [
   /^jobs\/[0-9a-f]{32}$/,
 ];
 const POST_WORLD = new RegExp(
-  `^worlds/(${NAME})/(start|stop|restart|update|backup|delete|players)$`,
+  `^worlds/(${NAME})/(start|stop|restart|update|backup|delete|players|access)$`,
 );
 
 type Ctx = { params: Promise<{ path: string[] }> };
@@ -75,5 +75,6 @@ export async function POST(req: Request, { params }: Ctx) {
   if (!m) return NextResponse.json({ error: "not found" }, { status: 404 });
   if (m[2] === "delete") return call("POST", path, { confirm: body.confirm });
   if (m[2] === "players") return call("POST", path, { players: body.players });
+  if (m[2] === "access") return call("POST", path, { open: body.open });
   return call("POST", path, {});
 }

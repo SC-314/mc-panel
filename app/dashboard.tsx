@@ -2,6 +2,12 @@
 
 import { useCallback, useEffect, useState } from "react";
 
+type Access = "locked" | "editable" | "flex";
+const ACCESS: { value: Access; label: string; help: string }[] = [
+  { value: "locked", label: "Locked list", help: "The players you list now are final." },
+  { value: "editable", label: "Editable list", help: "You can add and remove players later." },
+  { value: "flex", label: "Open or list", help: "Switch between anyone and your list at any time, and edit the list." },
+];
 type World = {
   name: string;
   state: string;
@@ -11,6 +17,8 @@ type World = {
   difficulty: string | null;
   hardcore: boolean | null;
   players: string[];
+  access: Access;
+  open: boolean;
   allow_updates: boolean;
   allow_backups: boolean;
   memory_mb: number | null;
@@ -58,6 +66,8 @@ export default function Dashboard({ host }: { host: string }) {
     difficulty: "normal",
     hardcore: false,
     players: "",
+    access: "editable" as Access,
+    open: false,
     allow_updates: true,
     allow_backups: false,
   });
@@ -140,7 +150,7 @@ export default function Dashboard({ host }: { host: string }) {
     e.preventDefault();
     if (
       !window.confirm(
-        "Rules cannot be changed after creation (except the player whitelist). Create this world?",
+        "Rules and the access type cannot be changed after creation. Create this world?",
       )
     )
       return;
@@ -151,6 +161,8 @@ export default function Dashboard({ host }: { host: string }) {
         difficulty: form.difficulty,
         hardcore: form.hardcore,
         players,
+        access: form.access,
+        open: form.access === "flex" && form.open,
         allow_updates: form.allow_updates,
         allow_backups: form.allow_backups,
       },
@@ -175,6 +187,13 @@ export default function Dashboard({ host }: { host: string }) {
     const players = typed.split(",").map((p) => p.trim()).filter(Boolean);
     if (players.length === 0) return;
     run(`players ${w.name} → ${players.join(", ")}`, `worlds/${w.name}/players`, { players });
+  }
+
+  function setOpen(w: World, open: boolean) {
+    const warning = isUp(w) ? " The world will restart, kicking everyone online." : "";
+    const question = open ? `Let ANYONE join "${w.name}"?` : `Only allow listed players on "${w.name}"?`;
+    if (!window.confirm(question + warning)) return;
+    run(`${open ? "open" : "close"} ${w.name}`, `worlds/${w.name}/access`, { open });
   }
 
   function toggleLogs(name: string) {
@@ -216,7 +235,10 @@ export default function Dashboard({ host }: { host: string }) {
               <dt>Version</dt>
               <dd>{w.version}</dd>
               <dt>Players</dt>
-              <dd>{w.players.join(", ")}</dd>
+              <dd>
+                {w.open ? "anyone can join" : w.players.join(", ")}
+                {w.access === "locked" && " (locked)"}
+              </dd>
               <dt>Memory</dt>
               <dd>{w.memory_mb === null ? "-" : `${w.memory_mb} MB`}</dd>
               <dt>Uptime</dt>
@@ -258,9 +280,14 @@ export default function Dashboard({ host }: { host: string }) {
               >
                 Backup
               </button>
-              <button disabled={busy} onClick={() => editPlayers(w)}>
+              <button disabled={busy || w.access === "locked"} onClick={() => editPlayers(w)}>
                 Players
               </button>
+              {w.access === "flex" && (
+                <button disabled={busy} onClick={() => setOpen(w, !w.open)}>
+                  {w.open ? "Only listed players" : "Open to anyone"}
+                </button>
+              )}
               <button onClick={() => toggleLogs(w.name)}>Logs</button>
               <button className="danger" disabled={busy} onClick={() => del(w.name)}>
                 Delete
@@ -291,7 +318,7 @@ export default function Dashboard({ host }: { host: string }) {
       <form className="card" onSubmit={create}>
         <h2>New world</h2>
         <p className="muted">
-          Rules are fixed at creation, except the player whitelist. Creative mode and commands are never available.
+          Rules are fixed at creation, except what the access type allows. Creative mode and commands are never available.
           {running >= maxRunning && ` ${maxRunning} worlds are already running; stop one first.`}
         </p>
         <label>
@@ -313,6 +340,31 @@ export default function Dashboard({ host }: { host: string }) {
             <option>hard</option>
           </select>
         </label>
+        <fieldset className="segmented">
+          <legend>Who can join</legend>
+          {ACCESS.map((o) => (
+            <label key={o.value}>
+              <input
+                type="radio"
+                name="access"
+                checked={form.access === o.value}
+                onChange={() => setForm({ ...form, access: o.value })}
+              />
+              <span>{o.label}</span>
+            </label>
+          ))}
+        </fieldset>
+        <p className="muted">{ACCESS.find((o) => o.value === form.access)?.help}</p>
+        {form.access === "flex" && (
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={form.open}
+              onChange={(e) => setForm({ ...form, open: e.target.checked })}
+            />
+            Start open to anyone
+          </label>
+        )}
         <label>
           Whitelisted players (comma separated)
           <input

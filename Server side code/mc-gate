@@ -25,12 +25,13 @@ ACTIONS = {
     "info": {"name"},
     "logs": {"name", "lines"},
     "create": {"name", "rules"},
+    "access": {"name", "open"},
     "players": {"name", "players"},
     "start": {"name"}, "stop": {"name"}, "restart": {"name"},
     "update": {"name"}, "backup": {"name"}, "delete": {"name"},
 }
-MUTATING = {"create", "players", "start", "stop", "restart", "update", "backup", "delete"}
-RULE_KEYS = {"difficulty", "hardcore", "players", "allow_updates", "allow_backups"}
+MUTATING = {"create", "access", "players", "start", "stop", "restart", "update", "backup", "delete"}
+RULE_KEYS = {"difficulty", "hardcore", "players", "access", "open", "allow_updates", "allow_backups"}
 
 
 class Fail(Exception):
@@ -68,9 +69,13 @@ def validate_rules(r):
         raise Fail("rules must contain exactly: " + ", ".join(sorted(RULE_KEYS)))
     if not isinstance(r["difficulty"], str) or r["difficulty"] not in mcw.DIFFICULTIES:
         raise Fail("invalid difficulty")
-    for k in ("hardcore", "allow_updates", "allow_backups"):
+    for k in ("hardcore", "open", "allow_updates", "allow_backups"):
         if not isinstance(r[k], bool):
             raise Fail(f"{k} must be true or false")
+    if not isinstance(r["access"], str) or r["access"] not in mcw.ACCESS_MODES:
+        raise Fail("invalid access mode")
+    if r["open"] and r["access"] != "flex":
+        raise Fail("only a flex world can be open to anyone")
     validate_players(r["players"])
     return r
 
@@ -111,6 +116,8 @@ def world_info(name):
         "difficulty": rules.get("difficulty"),
         "hardcore": rules.get("hardcore"),
         "players": rules.get("players", []),
+        "access": rules.get("access", "editable"),
+        "open": bool(rules.get("open")),
         "allow_updates": bool(rules.get("allow_updates")),
         "allow_backups": bool(rules.get("allow_backups")),
         "memory_mb": mem_mb,
@@ -135,7 +142,9 @@ def handle(req):
     if action == "create":
         rules = validate_rules(req.get("rules"))
         args = ["create", name, "--difficulty", rules["difficulty"],
-                "--players", ",".join(rules["players"])]
+                "--players", ",".join(rules["players"]), "--access", rules["access"]]
+        if rules["open"]:
+            args.append("--open")
         if rules["hardcore"]:
             args.append("--hardcore")
         if not rules["allow_updates"]:
@@ -151,6 +160,10 @@ def handle(req):
         return world_logs(name, req.get("lines", 100))
     if action == "players":
         return cli("players", name, "--set", ",".join(validate_players(req.get("players"))))
+    if action == "access":
+        if not isinstance(req.get("open"), bool):
+            raise Fail("open must be true or false")
+        return cli("access", name, "--open" if req["open"] else "--listed")
     if action == "delete":
         return cli("delete", name, "--yes")
     return cli(action, name)
