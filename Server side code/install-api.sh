@@ -72,6 +72,27 @@ systemctl restart mc-api
 sleep 1
 systemctl is-active --quiet mc-api || { journalctl -u mc-api -n 20 --no-pager; exit 1; }
 
+echo "== automatic backups =="
+cat > /etc/systemd/system/mc-backup.service <<'EOF'
+[Unit]
+Description=Back up Minecraft worlds that are due
+[Service]
+Type=oneshot
+ExecStart=/opt/mc-launcher/mc-world autobackup
+EOF
+cat > /etc/systemd/system/mc-backup.timer <<'EOF'
+[Unit]
+Description=Check for due Minecraft backups
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=10min
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now mc-backup.timer >/dev/null 2>&1
+systemctl is-active --quiet mc-backup.timer || { echo "backup timer failed to start" >&2; exit 1; }
+
 echo "== firewall 80/443 =="
 open_port() {
   local port="$1"

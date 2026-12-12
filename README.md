@@ -9,7 +9,7 @@ A small self-hosted platform for running **tamper-resistant Minecraft worlds** f
 
 ## Goals
 
-1. **Cheat-resistant by design.** Once the server is locked down, there is no normal way to give yourself creative mode, run commands or edit a world.
+1. **Cheat-resistant by design.** Once the server is locked down, there is no normal way to change a world's settings, run commands or edit it.
 2. **Fair hardcore.** In a hardcore world, dying is permanent. A dead player stays a spectator and cannot be revived by rejoining.
 3. **Easy to run.** Create, start, stop and back up worlds from a website. No terminal needed day to day.
 4. **Cheap.** Runs on a free-tier ARM VM, with a small website hosted on Vercel.
@@ -38,11 +38,15 @@ Browser ──► Website (Vercel) ──HTTPS──► API (VM)
 
 ## Anti-cheat rules
 
-Each world is created with:
+Each world's game mode, difficulty, generation options and game rules are chosen at creation
+and then locked. Game rules are applied by a root-owned, immutable datapack. Creative is only
+possible if picked at creation, and never in hardcore.
 
-- **No operators.** Nobody can run privileged commands.
-- **No commands, RCON or command blocks.**
-- **Whitelist only.** Managed through the panel's Players page.
+Every world is created with:
+
+- **No operators, commands or command blocks**, except in creative worlds created with cheats on.
+- **No RCON.**
+- **Player access** is picked at creation: locked list, editable list, or switchable between list and open.
 - **Locked config.** `server.properties` files are made immutable (`chattr +i`) so they can't be edited while running.
 - **No root, no sudo, no extra groups after lockdown.** SSH login as `ubuntu` with your key still works, but that account has no privileges. Root password login and root SSH are disabled, and the Oracle Cloud Agent is removed.
 
@@ -54,7 +58,8 @@ Why: in hardcore, spectator mode is how Minecraft records that a player is dead.
 
 ### Known trade-offs
 
-- **Backup restore is intentionally not offered**, because restoring could bring a dead player back to life.
+- **Hardcore worlds have no backups or restore**, because restoring could bring a dead player back to life.
+- **Backups live on the same disk as the server.** Replacing the boot volume erases them.
 - After lockdown, **you cannot fix the server or install a newer Java** without rebuilding the VM.
 - Anyone with access to your **Oracle Cloud account** can replace the VM's disk and remove the lock. Protect that account with a strong password and two-factor login.
 
@@ -159,4 +164,4 @@ website/            TODO: Vercel site
 
 - One VM, so one machine's worth of players and worlds
 - Written for a specific Oracle setup and not tested elsewhere
-- No backup restore, by design
+- No restore for hardcore worlds, by design

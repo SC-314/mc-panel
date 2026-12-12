@@ -26,12 +26,13 @@ ACTIONS = {
     "logs": {"name", "lines"},
     "create": {"name", "rules"},
     "access": {"name", "open"},
+    "restore": {"name", "backup"},
     "players": {"name", "players"},
     "start": {"name"}, "stop": {"name"}, "restart": {"name"},
     "update": {"name"}, "backup": {"name"}, "delete": {"name"},
 }
-MUTATING = {"create", "access", "players", "start", "stop", "restart", "update", "backup", "delete"}
-RULE_KEYS = {"difficulty", "hardcore", "players", "access", "open", "allow_updates", "allow_backups"}
+MUTATING = {"create", "restore", "access", "players", "start", "stop", "restart", "update", "backup", "delete"}
+RULE_KEYS = {"difficulty", "hardcore", "players", "access", "open", "allow_updates", "allow_backups", "settings"}
 
 
 class Fail(Exception):
@@ -77,6 +78,10 @@ def validate_rules(r):
     if r["open"] and r["access"] != "flex":
         raise Fail("only a flex world can be open to anyone")
     validate_players(r["players"])
+    try:
+        mcw.validate_settings(r["settings"], r["hardcore"])
+    except ValueError as e:
+        raise Fail(str(e))
     return r
 
 
@@ -120,6 +125,8 @@ def world_info(name):
         "open": bool(rules.get("open")),
         "allow_updates": bool(rules.get("allow_updates")),
         "allow_backups": bool(rules.get("allow_backups")),
+        "settings": rules.get("settings", {}),
+        "backups": mcw.list_backups(name),
         "memory_mb": mem_mb,
         "uptime_s": uptime,
         "last_backup": last,
@@ -142,7 +149,8 @@ def handle(req):
     if action == "create":
         rules = validate_rules(req.get("rules"))
         args = ["create", name, "--difficulty", rules["difficulty"],
-                "--players", ",".join(rules["players"]), "--access", rules["access"]]
+                "--players", ",".join(rules["players"]), "--access", rules["access"],
+                "--settings", json.dumps(rules["settings"])]
         if rules["open"]:
             args.append("--open")
         if rules["hardcore"]:
@@ -164,6 +172,11 @@ def handle(req):
         if not isinstance(req.get("open"), bool):
             raise Fail("open must be true or false")
         return cli("access", name, "--open" if req["open"] else "--listed")
+    if action == "restore":
+        backup = req.get("backup")
+        if not isinstance(backup, str) or not mcw.BACKUP_RE.fullmatch(backup):
+            raise Fail("invalid backup")
+        return cli("restore", name, backup)
     if action == "delete":
         return cli("delete", name, "--yes")
     return cli(action, name)

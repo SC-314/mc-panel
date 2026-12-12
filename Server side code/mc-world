@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """mc-world: locked-world launcher. Create, lifecycle, update, backup, delete."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -23,7 +25,10 @@ UNIT_DIR = Path("/etc/systemd/system")
 JAVA = "/usr/bin/java"
 PORT_RANGE = range(25565, 25576)    # 25565-25575
 MAX_RUNNING = 2
-MAX_BACKUPS = 10                    # per world, oldest pruned
+KEEP = {"manual": 10, "auto": 10, "safety": 3}   # backups kept per world, oldest pruned
+STAGING = Path("/srv/mc-staging")   # root-only scratch space for restores
+LOCK_FILE = "/run/mc-gate.lock"     # shared with mc-gate: one change at a time
+BACKUP_RE = re.compile(r"^[a-z0-9-]{1,24}-(\d{8}T\d{6}Z)-(manual|auto|safety)\.tar\.gz$")
 HEAP = "4G"
 MEM_MAX = "5G"                      # systemd hard cap: heap + JVM overhead
 
@@ -33,6 +38,118 @@ DIFFICULTIES = ("peaceful", "easy", "normal", "hard")
 # chosen at creation, never changes:
 #   locked = list is final, editable = list can change, flex = list or open to anyone
 ACCESS_MODES = ("locked", "editable", "flex")
+
+# ---------- settings (chosen at creation, never change) ----------
+# Must match lib/settings.ts in the website.
+
+GAMERULES_BOOL = {
+    **dict.fromkeys((
+        "allow_entering_nether_using_portals", "pvp", "natural_health_regeneration",
+        "fall_damage", "fire_damage", "drowning_damage", "freeze_damage",
+        "ender_pearls_vanish_on_death", "spawn_mobs", "spawn_monsters", "spawn_phantoms",
+        "spawn_patrols", "spawn_wandering_traders", "spawn_wardens", "raids", "mob_griefing",
+        "forgive_dead_players", "advance_time", "advance_weather", "tnt_explodes",
+        "show_death_messages", "show_advancement_messages", "locator_bar"), True),
+    **dict.fromkeys((
+        "keep_inventory", "immediate_respawn", "limited_crafting", "universal_anger",
+        "reduced_debug_info"), False),
+}
+GAMERULES_INT = {                       # default, min, max
+    "players_sleeping_percentage": (100, 0, 100),
+    "respawn_radius": (10, 0, 64),
+    "fire_spread_radius_around_player": (128, -1, 512),
+    "random_tick_speed": (3, 0, 100),
+}
+SETTINGS = {
+    "gamemode": ("choice", "survival", ("survival", "creative", "adventure")),
+    "world_type": ("choice", "normal",
+                   ("normal", "flat", "large_biomes", "amplified", "single_biome_surface")),
+    "motd": ("text", "", r"[A-Za-z0-9 .,!?_-]{0,59}"),
+    "seed": ("text", "", r"[A-Za-z0-9 _-]{0,32}"),
+    "structures": ("bool", True),
+    "cheats": ("bool", False),
+    "backup_hours": ("int", 24, 0, 168),
+    "max_players": ("int", 20, 1, 50),
+    "view_distance": ("int", 10, 3, 16),
+    "simulation_distance": ("int", 10, 3, 12),
+    "idle_kick": ("int", 0, 0, 120),
+    **{k: ("bool", v) for k, v in GAMERULES_BOOL.items()},
+    **{k: ("int", *v) for k, v in GAMERULES_INT.items()},
+}
+PACK = "locked-rules"
+
+
+def validate_settings(given, hardcore):
+    """Returns every setting with defaults filled in, or raises ValueError."""
+    if not isinstance(given, dict) or set(given) - set(SETTINGS):
+        raise ValueError("unknown setting")
+    out = {}
+    for key, (kind, default, *extra) in SETTINGS.items():
+        v = given.get(key, default)
+        if kind == "bool":
+            ok = type(v) is bool
+        elif kind == "int":
+            ok = type(v) is int and extra[0] <= v <= extra[1]
+        elif kind == "choice":
+            ok = isinstance(v, str) and v in extra[0]
+        else:
+            ok = isinstance(v, str) and re.fullmatch(extra[0], v) is not None
+        if not ok:
+            raise ValueError(f"invalid value for {key}")
+        out[key] = v
+    if hardcore and out["gamemode"] != "survival":
+        raise ValueError("hardcore worlds must be survival")
+    if out["cheats"] and out["gamemode"] != "creative":
+        raise ValueError("cheats are only available in creative worlds")
+    return out
+
+
+def datapack_files(settings):
+    """A datapack that sets every game rule each time the server loads. No operator needed.
+    One function per rule, so a rule renamed by a future update cannot break the others."""
+    rules = {k: settings[k] for k in (*GAMERULES_BOOL, *GAMERULES_INT)}
+    rules["command_blocks_work"] = settings["cheats"]
+    files = {
+        "pack.mcmeta": json.dumps({"pack": {"description": "Locked world rules",
+                                            "min_format": [101, 0], "max_format": 9999}}),
+        "data/locked/function/announce.mcfunction": "say Locked rules applied\n",
+    }
+    for rule, v in rules.items():
+        files[f"data/locked/function/{rule}.mcfunction"] = f"gamerule {rule} {str(v).lower()}\n"
+    apply = json.dumps(
+        {"values": [{"id": f"locked:{n}", "required": False} for n in (*rules, "announce")]})
+    if not settings["cheats"]:
+        files["data/minecraft/tags/function/load.json"] = apply      # re-applied on every start
+        return files
+    # cheat worlds: apply once, so game rules changed by command survive a restart
+    files["data/locked/tags/function/rules.json"] = apply
+    files["data/locked/function/first.mcfunction"] = (
+        "execute unless data storage locked:state {done:1b} run function #locked:rules\n"
+        "data modify storage locked:state done set value 1b\n")
+    files["data/minecraft/tags/function/load.json"] = json.dumps({"values": ["locked:first"]})
+    return files
+
+
+def ops_json(players, cheats):
+    """Level 2: game commands, but no /op, /whitelist, /ban or /stop."""
+    ops = [{**p, "level": 2, "bypassesPlayerLimit": False} for p in players] if cheats else []
+    return json.dumps(ops, indent=2) + "\n"
+
+
+def install_datapack(wdir, user, settings):
+    """Root-owned and immutable, inside a world folder the server can otherwise write to."""
+    world = wdir / "world"
+    world.mkdir(mode=0o750, exist_ok=True)
+    shutil.chown(world, user, user)
+    datapacks = world / "datapacks"
+    for rel, text in datapack_files(settings).items():
+        path = datapacks / PACK / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    for path in [datapacks, *datapacks.rglob("*")]:
+        os.chmod(path, 0o755 if path.is_dir() else 0o644)
+    run("chattr", "-R", "+i", str(datapacks))
+
 
 MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 ALLOWED_HOSTS = {"piston-meta.mojang.com", "piston-data.mojang.com",
@@ -296,21 +413,31 @@ def teardown(name, user, port):
 
 # ---------- create ----------
 
-def render_properties(port, difficulty, hardcore, open_join):
+def render_properties(port, difficulty, hardcore, open_join, settings):
     props = {
         "server-port": port,
         "difficulty": difficulty,
         "hardcore": str(hardcore).lower(),
-        "gamemode": "survival",
+        "gamemode": settings["gamemode"],
         "force-gamemode": str(not hardcore).lower(),   # true would revive dead hardcore players
-        "op-permission-level": 1,
+        "op-permission-level": 2 if settings["cheats"] else 1,
+        "function-permission-level": 2,                # lets the locked datapack set game rules
+        "initial-enabled-packs": f"vanilla,file/{PACK}",
         "enable-rcon": "false",
-        "enable-command-block": "false",
+        "management-server-enabled": "false",
         "white-list": str(not open_join).lower(),
         "enforce-whitelist": str(not open_join).lower(),
         "online-mode": "true",
         "enable-query": "false",
         "level-name": "world",
+        "level-seed": settings["seed"],
+        "level-type": "minecraft:" + settings["world_type"],
+        "generate-structures": str(settings["structures"]).lower(),
+        "motd": settings["motd"] or "A Minecraft Server",
+        "max-players": settings["max_players"],
+        "view-distance": settings["view_distance"],
+        "simulation-distance": settings["simulation_distance"],
+        "player-idle-timeout": settings["idle_kick"],
     }
     return "".join(f"{k}={v}\n" for k, v in props.items())
 
@@ -364,11 +491,12 @@ def create_world(args, user, port, info, jar, players):
         "open": args.open,
         "allow_updates": not args.no_updates,
         "allow_backups": args.backups,
+        "settings": args.settings,
     }
     files = {
-        "server.properties": render_properties(port, difficulty, args.hardcore, args.open),
+        "server.properties": render_properties(port, difficulty, args.hardcore, args.open, args.settings),
         "whitelist.json": json.dumps(players, indent=2) + "\n",
-        "ops.json": "[]\n",
+        "ops.json": ops_json(players, args.settings["cheats"]),
         "eula.txt": "eula=true\n",
         "rules.json": json.dumps(rules, indent=2) + "\n",
     }
@@ -384,6 +512,7 @@ def create_world(args, user, port, info, jar, players):
         for fname in [*files, "server.jar"]:
             os.chmod(wdir / fname, 0o644)           # root-owned, readable by the server
             run("chattr", "+i", str(wdir / fname))  # immutable
+        install_datapack(wdir, user, args.settings)
         (UNIT_DIR / unit_name(args.name)).write_text(render_unit(args.name, user, wdir))
         run("systemctl", "daemon-reload")
         firewall_open(port)
@@ -422,11 +551,20 @@ def cmd_restart(name):
         cmd_start(name)
 
 
+def list_backups(name):
+    """Newest first."""
+    out = []
+    for f in backup_dir(name).glob(f"{name}-*.tar.gz"):
+        m = BACKUP_RE.fullmatch(f.name)
+        if m:
+            out.append({"file": f.name, "stamp": m.group(1), "kind": m.group(2),
+                        "size": f.stat().st_size})
+    return sorted(out, key=lambda b: (b["stamp"], b["file"]), reverse=True)
+
+
 def last_backup(name):
-    files = sorted(backup_dir(name).glob(f"{name}-*.tar.gz"))
-    if not files:
-        return "none"
-    return files[-1].name[len(name) + 1:-len(".tar.gz")]
+    backups = list_backups(name)
+    return backups[0]["stamp"] if backups else "none"
 
 
 def cmd_status(name):
@@ -462,16 +600,35 @@ def cmd_list():
 
 # ---------- backup / update ----------
 
-def snapshot(name):
-    """Write a tar.gz of the world. The server must already be stopped."""
+def verify_backup(path):
+    """Read every byte back, so a damaged archive is caught now and not at restore time."""
+    seen_level = False
+    with tarfile.open(path, "r:gz") as tar:
+        for member in tar:
+            seen_level |= member.name == "world/level.dat"
+            if member.isfile():
+                with tar.extractfile(member) as f:
+                    while f.read(1 << 20):
+                        pass
+    if not seen_level:
+        raise RuntimeError("backup has no world/level.dat")
+
+
+def snapshot(name, kind):
+    """Write and verify a tar.gz of the world. The server must already be stopped."""
     wdir = world_dir(name)
+    if not (wdir / "world" / "level.dat").is_file():
+        raise RuntimeError("nothing to back up yet: the world has not been generated")
     bdir = backup_dir(name)
     BACKUP_BASE.mkdir(mode=0o755, parents=True, exist_ok=True)
     BACKUP_BASE.chmod(0o755)
     bdir.mkdir(mode=0o755, exist_ok=True)
     bdir.chmod(0o755)
+    size = sum(f.lstat().st_size for f in (wdir / "world").rglob("*"))
+    if shutil.disk_usage(bdir).free < size + (2 << 30):
+        raise RuntimeError("not enough free disk space for a backup")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    final = bdir / f"{name}-{stamp}.tar.gz"
+    final = bdir / f"{name}-{stamp}-{kind}.tar.gz"
     tmp = bdir / f".{name}-{stamp}.tmp"
 
     def as_root(ti):
@@ -485,28 +642,161 @@ def snapshot(name):
                 path = wdir / item
                 if path.exists():
                     tar.add(path, arcname=item, filter=as_root)
+        verify_backup(tmp)
         os.chmod(tmp, 0o644)
         os.replace(tmp, final)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    for old in sorted(bdir.glob(f"{name}-*.tar.gz"))[:-MAX_BACKUPS]:
-        old.unlink()
+    # prune only after the new one is verified
+    for old in [b for b in list_backups(name) if b["kind"] == kind][KEEP[kind]:]:
+        (bdir / old["file"]).unlink()
     return final
 
 
-def cmd_backup(name):
+def cmd_backup(name, kind="manual"):
     if not read_rules(name).get("allow_backups"):
         die("backups are not enabled for this world")
     was_running = is_running(name)
     if was_running:
         run("systemctl", "stop", unit_name(name))   # consistent copy, no console needed
     try:
-        path = snapshot(name)
+        path = snapshot(name, kind)
     finally:
         if was_running:
             run("systemctl", "start", unit_name(name))
-    print(f"backup written: {path} ({path.stat().st_size // 1024} KB)")
+    print(f"backup written and verified: {path} ({path.stat().st_size // 1024} KB)")
+
+
+def chown_tree(root, user):
+    for path in [root, *root.rglob("*")]:
+        shutil.chown(path, user, user, follow_symlinks=False) if path.is_symlink() \
+            else shutil.chown(path, user, user)
+
+
+def cmd_restore(name, backup):
+    """Put the world folder back. Settings, player list and rules stay as they are now."""
+    rules = read_rules(name)
+    if rules.get("hardcore"):
+        die("hardcore worlds cannot be restored: it would bring dead players back")
+    if not rules.get("allow_backups"):
+        die("backups are not enabled for this world")
+    if backup not in [b["file"] for b in list_backups(name)]:
+        die("no such backup")
+    source = backup_dir(name) / backup
+    try:
+        verify_backup(source)
+    except (OSError, EOFError, tarfile.TarError, RuntimeError) as e:
+        die(f"backup is damaged, nothing was changed: {e}")
+
+    wdir = world_dir(name)
+    stage = STAGING / name
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir(mode=0o700, parents=True)
+    was_running = is_running(name)
+    if was_running:
+        run("systemctl", "stop", unit_name(name))
+    try:
+        # unpack first: the safety backup below may prune the file being restored
+        with tarfile.open(source, "r:gz") as tar:
+            members = [m for m in tar if m.name.split("/")[0] == "world"
+                       and m.name.split("/")[1:2] != ["datapacks"]]
+            tar.extractall(stage, members=members, filter="data")
+        snapshot(name, "safety")                       # so a restore can be undone
+        user = f"mc-{name}"
+        chown_tree(stage / "world", user)
+        install_datapack(stage, user, validate_settings(rules.get("settings", {}), False))
+        live, old = wdir / "world", stage / "old"
+        subprocess.run(["chattr", "-R", "-i", str(live / "datapacks")], capture_output=True)
+        os.rename(live, old)
+        try:
+            os.rename(stage / "world", live)
+        except BaseException:
+            os.rename(old, live)
+            raise
+    finally:
+        subprocess.run(["chattr", "-R", "+i", str(wdir / "world" / "datapacks")],
+                       capture_output=True)
+        subprocess.run(["chattr", "-R", "-i", str(stage)], capture_output=True)
+        shutil.rmtree(stage, ignore_errors=True)
+        if was_running:
+            run("systemctl", "start", unit_name(name))
+    print(f"restored {name} from {backup}")
+
+
+# ---------- automatic backups ----------
+
+def varint(n):
+    out = b""
+    while True:
+        byte, n = n & 0x7F, n >> 7
+        out += bytes([byte | (0x80 if n else 0)])
+        if not n:
+            return out
+
+
+def read_varint(f):
+    n = 0
+    for shift in range(0, 35, 7):
+        b = f.read(1)
+        if not b:
+            raise OSError("connection closed")
+        n |= (b[0] & 0x7F) << shift
+        if not b[0] & 0x80:
+            return n
+    raise OSError("bad varint")
+
+
+def players_online(port):
+    """Ask the server the same way the multiplayer list does. None if it cannot be told."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            host = b"localhost"
+            hello = (b"\x00" + varint(0xFFFFFFFF) + varint(len(host)) + host
+                     + port.to_bytes(2, "big") + b"\x01")
+            s.sendall(varint(len(hello)) + hello + b"\x01\x00")
+            with s.makefile("rb") as f:
+                read_varint(f)                      # packet length
+                read_varint(f)                      # packet id
+                data = f.read(read_varint(f))
+        return int(json.loads(data)["players"]["online"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def auto_backup(name):
+    """Back up if someone has played since the last one, it is due, and nobody is on now."""
+    rules = read_rules(name)
+    hours = rules.get("settings", {}).get("backup_hours", 0)
+    if not rules.get("allow_backups") or not hours or not is_running(name):
+        return
+    online = players_online(rules.get("port"))
+    if online is None:
+        return
+    bdir = backup_dir(name)
+    bdir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    played = bdir / ".played"
+    if online:
+        played.touch()
+        return
+    stamp = last_backup(name)
+    if stamp != "none":
+        last = datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).timestamp()
+        if time.time() - last < hours * 3600:
+            return
+        if not played.exists() or played.stat().st_mtime < last:
+            return                                  # unchanged, keep the older backups
+    cmd_backup(name, "auto")
+
+
+def cmd_autobackup():
+    with open(LOCK_FILE, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for name in world_names():
+            try:
+                auto_backup(name)
+            except (Exception, SystemExit) as e:    # one bad world must not stop the rest
+                print(f"auto backup of {name} failed: {e!r}", file=sys.stderr)
 
 
 def swap_in(path, writer):
@@ -557,7 +847,7 @@ def cmd_update(name):
             run("systemctl", "stop", unit_name(name))
         try:
             if rules.get("allow_backups"):
-                snapshot(name)
+                snapshot(name, "safety")
             swap_in(wdir / "server.jar", lambda t: shutil.copyfile(jar, t))
             rules["version"] = info["id"]
             swap_in(wdir / "rules.json",
@@ -584,6 +874,8 @@ def cmd_players(name, players):
                 lambda t: t.write_text(json.dumps(resolved, indent=2) + "\n"))
         swap_in(wdir / "rules.json",
                 lambda t: t.write_text(json.dumps(rules, indent=2) + "\n"))
+        if rules.get("settings", {}).get("cheats"):
+            swap_in(wdir / "ops.json", lambda t: t.write_text(ops_json(resolved, True)))
     finally:
         if was_running:
             run("systemctl", "start", unit_name(name))
@@ -640,6 +932,7 @@ def build_parser():
                    help="comma-separated whitelist")
     c.add_argument("--access", choices=ACCESS_MODES, default="editable")
     c.add_argument("--open", action="store_true", help="start open to anyone (flex only)")
+    c.add_argument("--settings", default="{}", help="JSON object, see SETTINGS")
     c.add_argument("--no-updates", action="store_true")
     c.add_argument("--backups", action="store_true")
 
@@ -655,6 +948,10 @@ def build_parser():
     mode = ac.add_mutually_exclusive_group(required=True)
     mode.add_argument("--open", action="store_true")
     mode.add_argument("--listed", action="store_true")
+    rs = sub.add_parser("restore")
+    rs.add_argument("name")
+    rs.add_argument("backup")
+    sub.add_parser("autobackup")
     d = sub.add_parser("delete")
     d.add_argument("name")
     d.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
@@ -669,6 +966,9 @@ def main():
     if args.cmd == "list":
         cmd_list()
         return
+    if args.cmd == "autobackup":
+        cmd_autobackup()
+        return
 
     valid_name(args.name)
 
@@ -681,6 +981,12 @@ def main():
             die(f"user {user} already exists")
         except KeyError:
             pass
+        try:
+            args.settings = validate_settings(json.loads(args.settings), args.hardcore)
+        except ValueError as e:
+            die(str(e))
+        if args.hardcore and args.backups:
+            die("hardcore worlds cannot be restored, so they have no backups")
         if args.open and args.access != "flex":
             die("only a flex world can be open to anyone")
         if running_count() >= MAX_RUNNING:
@@ -718,6 +1024,8 @@ def main():
         cmd_players(args.name, args.players)
     elif args.cmd == "access":
         cmd_access(args.name, args.open)
+    elif args.cmd == "restore":
+        cmd_restore(args.name, args.backup)
     elif args.cmd == "delete":
         cmd_delete(args.name, args.yes)
 

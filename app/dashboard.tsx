@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { DEFAULTS, FIELDS, GROUPS, PRESETS, type Field, type Settings, type Value } from "@/lib/settings";
 
 type Access = "locked" | "editable" | "flex";
 const ACCESS: { value: Access; label: string; help: string }[] = [
@@ -21,10 +22,13 @@ type World = {
   open: boolean;
   allow_updates: boolean;
   allow_backups: boolean;
+  settings?: Settings;
+  backups?: Backup[];
   memory_mb: number | null;
   uptime_s: number | null;
   last_backup: string | null;
 };
+type Backup = { file: string; stamp: string; kind: string; size: number };
 type Activity = { key: string; label: string; status: "running" | "done" | "failed"; error?: string };
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Resp = { ok: boolean; status: number; data: any };
@@ -54,6 +58,47 @@ function fmtUptime(s: number | null) {
   return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
 }
 
+function changedSettings(s: Settings = {}) {
+  return FIELDS.filter((f) => f.key in s && s[f.key] !== f.def).map((f) => {
+    const v = s[f.key];
+    return `${f.label}: ${v === true ? "on" : v === false ? "off" : v}`;
+  });
+}
+
+function SettingInput({ field: f, value, locked, onChange }: {
+  field: Field; value: Value; locked: boolean; onChange: (v: Value) => void;
+}) {
+  if (f.type === "bool") {
+    return (
+      <label className="check">
+        <input type="checkbox" checked={value as boolean} onChange={(e) => onChange(e.target.checked)} />
+        {f.label}
+      </label>
+    );
+  }
+  return (
+    <label>
+      {f.label}
+      {f.type === "choice" ? (
+        <select value={value as string} disabled={locked} onChange={(e) => onChange(e.target.value)}>
+          {f.options.map((o) => (
+            <option key={o} value={o}>{o.replaceAll("_", " ")}</option>
+          ))}
+        </select>
+      ) : f.type === "int" ? (
+        <input type="number" min={f.min} max={f.max} step={1} required value={value as number}
+          onChange={(e) => onChange(e.target.value === "" ? "" : Number(e.target.value))} />
+      ) : (
+        <input value={value as string} maxLength={f.max} pattern={f.pattern}
+          onChange={(e) => onChange(e.target.value)} />
+      )}
+    </label>
+  );
+}
+
+const fmtStamp = (s: string) =>
+  fmtDate(s.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, "$1-$2-$3T$4:$5:$6Z"));
+
 export default function Dashboard({ host }: { host: string }) {
   const [worlds, setWorlds] = useState<World[] | null>(null);
   const [maxRunning, setMaxRunning] = useState(2);
@@ -70,6 +115,7 @@ export default function Dashboard({ host }: { host: string }) {
     open: false,
     allow_updates: true,
     allow_backups: false,
+    settings: DEFAULTS,
   });
 
   const refresh = useCallback(async () => {
@@ -150,7 +196,9 @@ export default function Dashboard({ host }: { host: string }) {
     e.preventDefault();
     if (
       !window.confirm(
-        "Rules and the access type cannot be changed after creation. Create this world?",
+        `These settings are LOCKED forever once the world exists:\n\n` +
+          [`Difficulty: ${form.hardcore ? "HARDCORE" : form.difficulty}`, ...changedSettings(form.settings)].join("\n") +
+          "\n\nCreate this world?",
       )
     )
       return;
@@ -164,7 +212,8 @@ export default function Dashboard({ host }: { host: string }) {
         access: form.access,
         open: form.access === "flex" && form.open,
         allow_updates: form.allow_updates,
-        allow_backups: form.allow_backups,
+        allow_backups: form.allow_backups && !form.hardcore,
+        settings: form.settings,
       },
     });
     if (ok) setForm({ ...form, name: "", players: "" });
@@ -194,6 +243,14 @@ export default function Dashboard({ host }: { host: string }) {
     const question = open ? `Let ANYONE join "${w.name}"?` : `Only allow listed players on "${w.name}"?`;
     if (!window.confirm(question + warning)) return;
     run(`${open ? "open" : "close"} ${w.name}`, `worlds/${w.name}/access`, { open });
+  }
+
+  function restore(w: World, b: Backup) {
+    const question =
+      `Put "${w.name}" back to how it was at ${fmtStamp(b.stamp)}?\n\n` +
+      "Everything since then is replaced. The current world is saved as a safety backup first." +
+      (isUp(w) ? "\nEveryone online will be kicked." : "");
+    if (window.confirm(question)) run(`restore ${w.name}`, `worlds/${w.name}/restore`, { backup: b.file });
   }
 
   function toggleLogs(name: string) {
@@ -247,7 +304,16 @@ export default function Dashboard({ host }: { host: string }) {
               <dd>{w.allow_backups ? fmtDate(w.last_backup) : "disabled"}</dd>
               <dt>Rules</dt>
               <dd>
-                {w.hardcore ? "hardcore" : w.difficulty}, updates {w.allow_updates ? "on" : "off"}
+                {w.hardcore ? "hardcore" : w.difficulty}, {String(w.settings?.gamemode ?? "survival")}, updates{" "}
+                {w.allow_updates ? "on" : "off"}
+                {changedSettings(w.settings).length > 0 && (
+                  <details>
+                    <summary>{changedSettings(w.settings).length} custom settings</summary>
+                    {changedSettings(w.settings).map((line) => (
+                      <div key={line}>{line}</div>
+                    ))}
+                  </details>
+                )}
               </dd>
             </dl>
             <div className="actions">
@@ -293,6 +359,21 @@ export default function Dashboard({ host }: { host: string }) {
                 Delete
               </button>
             </div>
+            {w.allow_backups && (
+              <details>
+                <summary>Backups ({w.backups?.length ?? 0})</summary>
+                {w.backups?.map((b) => (
+                  <div className="row backup" key={b.file}>
+                    <span>
+                      {fmtStamp(b.stamp)} · {b.kind} · {(b.size / 1048576).toFixed(1)} MB
+                    </span>
+                    <button className="ghost" disabled={busy} onClick={() => restore(w, b)}>
+                      Restore
+                    </button>
+                  </div>
+                ))}
+              </details>
+            )}
             {logsFor === w.name && <pre className="logs">{logs.join("\n") || "(no log lines)"}</pre>}
           </section>
         ))}
@@ -318,9 +399,17 @@ export default function Dashboard({ host }: { host: string }) {
       <form className="card" onSubmit={create}>
         <h2>New world</h2>
         <p className="muted">
-          Rules are fixed at creation, except what the access type allows. Creative mode and commands are never available.
+          Rules are fixed at creation, Everything here is locked once the world is created; only the player list can change, if the access type allows it. Commands only exist in creative worlds with cheats on.
           {running >= maxRunning && ` ${maxRunning} worlds are already running; stop one first.`}
         </p>
+        <div className="actions">
+          {PRESETS.map((p) => (
+            <button type="button" className="ghost" key={p.label}
+              onClick={() => setForm({ ...form, difficulty: p.difficulty, hardcore: p.hardcore, settings: { ...DEFAULTS, ...p.settings } })}>
+              {p.label}
+            </button>
+          ))}
+        </div>
         <label>
           Name
           <input
@@ -333,7 +422,7 @@ export default function Dashboard({ host }: { host: string }) {
         </label>
         <label>
           Difficulty
-          <select value={form.difficulty} onChange={(e) => setForm({ ...form, difficulty: e.target.value })}>
+          <select value={form.hardcore ? "hard" : form.difficulty} disabled={form.hardcore} onChange={(e) => setForm({ ...form, difficulty: e.target.value })}>
             <option>peaceful</option>
             <option>easy</option>
             <option>normal</option>
@@ -378,9 +467,15 @@ export default function Dashboard({ host }: { host: string }) {
           <input
             type="checkbox"
             checked={form.hardcore}
-            onChange={(e) => setForm({ ...form, hardcore: e.target.checked })}
+            onChange={(e) =>
+              setForm({
+                ...form,
+                hardcore: e.target.checked,
+                settings: e.target.checked ? { ...form.settings, gamemode: "survival", cheats: false } : form.settings,
+              })
+            }
           />
-          Hardcore (forces hard difficulty)
+          Hardcore (survival, hard difficulty, death is permanent)
         </label>
         <label className="check">
           <input
@@ -393,11 +488,34 @@ export default function Dashboard({ host }: { host: string }) {
         <label className="check">
           <input
             type="checkbox"
-            checked={form.allow_backups}
+            checked={form.allow_backups && !form.hardcore}
+            disabled={form.hardcore}
             onChange={(e) => setForm({ ...form, allow_backups: e.target.checked })}
           />
-          Allow backups
+          Allow backups and restore{form.hardcore && " (not for hardcore: it would revive the dead)"}
         </label>
+        {GROUPS.map((g) => (
+          <details className="group" key={g.title}>
+            <summary>{g.title}</summary>
+            <div className="fields">
+              {g.fields.map((f) => (
+                <SettingInput
+                  key={f.key}
+                  field={f}
+                  value={form.settings[f.key]}
+                  locked={f.key === "gamemode" && form.hardcore}
+                  onChange={(v) => {
+                    const settings = { ...form.settings, [f.key]: v };
+                    // picking creative turns cheats on; leaving creative turns them off
+                    if (f.key === "gamemode") settings.cheats = v === "creative";
+                    if (f.key === "cheats" && settings.gamemode !== "creative") settings.cheats = false;
+                    setForm({ ...form, settings });
+                  }}
+                />
+              ))}
+            </div>
+          </details>
+        ))}
         <button disabled={busy || running >= maxRunning}>Create and start</button>
       </form>
     </main>
