@@ -28,10 +28,13 @@ ACTIONS = {
     "access": {"name", "open"},
     "restore": {"name", "backup"},
     "players": {"name", "players"},
+    "tune": {"name", "changes"},
+    "mode": {"mode", "name", "maximize"},
+    "report": {"name"},
     "start": {"name"}, "stop": {"name"}, "restart": {"name"},
     "update": {"name"}, "backup": {"name"}, "delete": {"name"},
 }
-MUTATING = {"create", "restore", "access", "players", "start", "stop", "restart", "update", "backup", "delete"}
+MUTATING = {"create", "restore", "access", "players", "tune", "mode", "start", "stop", "restart", "update", "backup", "delete"}
 RULE_KEYS = {"difficulty", "hardcore", "players", "access", "open", "allow_updates", "allow_backups", "settings"}
 
 
@@ -50,7 +53,7 @@ def validate(req):
     if set(req) - {"action"} - ACTIONS[action]:
         raise Fail("unexpected fields")
     name = req.get("name")
-    if "name" in ACTIONS[action]:
+    if "name" in ACTIONS[action] and not (action == "mode" and name is None):
         if not isinstance(name, str) or not mcw.NAME_RE.fullmatch(name):
             raise Fail("invalid world name")
     return action, name
@@ -146,7 +149,21 @@ def handle(req):
     action, name = validate(req)
     if action == "list":
         return {"worlds": [world_info(n) for n in mcw.world_names()],
-                "max_running": mcw.MAX_RUNNING}
+                "max_running": mcw.max_running(), "mode": mcw.mode_info()}
+    if action == "mode":
+        mode = req.get("mode")
+        if not isinstance(mode, str) or mode not in mcw.MODES:
+            raise Fail("mode must be shared or single")
+        if mode == "shared":
+            return cli("mode", "--shared")
+        if not isinstance(name, str):
+            raise Fail("choose the world that gets everything")
+        if not mcw.world_dir(name).is_dir():
+            raise Fail("no such world", 404)
+        maximize = req.get("maximize", True)
+        if not isinstance(maximize, bool):
+            raise Fail("maximize must be true or false")
+        return cli("mode", "--single", name, *([] if maximize else ["--no-maximize"]))
     if action == "create":
         rules = validate_rules(req.get("rules"))
         args = ["create", name, "--difficulty", rules["difficulty"],
@@ -169,6 +186,14 @@ def handle(req):
         return world_info(name)
     if action == "logs":
         return world_logs(name, req.get("lines", 100))
+    if action == "report":
+        return mcw.build_report(name)
+    if action == "tune":
+        try:
+            changes = mcw.parse_changes(req.get("changes"))
+        except ValueError as e:
+            raise Fail(str(e))
+        return cli("tune", name, "--set", json.dumps(changes))
     if action == "players":
         return cli("players", name, "--set", ",".join(validate_players(req.get("players"))))
     if action == "access":

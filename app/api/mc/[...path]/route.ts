@@ -9,10 +9,11 @@ const GET_ROUTES = [
   /^worlds$/,
   new RegExp(`^worlds/${NAME}$`),
   new RegExp(`^worlds/${NAME}/logs$`),
+  new RegExp(`^worlds/${NAME}/report$`),
   /^jobs\/[0-9a-f]{32}$/,
 ];
 const POST_WORLD = new RegExp(
-  `^worlds/(${NAME})/(start|stop|restart|update|backup|delete|players|access|restore)$`,
+  `^worlds/(${NAME})/(start|stop|restart|update|backup|delete|players|access|restore|tune)$`,
 );
 
 type Ctx = { params: Promise<{ path: string[] }> };
@@ -71,11 +72,13 @@ export async function POST(req: Request, { params }: Ctx) {
   const raw = await req.json().catch(() => ({}));
   const body = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
   if (path === "worlds") return call("POST", path, { name: body.name, rules: body.rules });
+  if (path === "mode") return call("POST", path, { mode: body.mode, name: body.name, maximize: body.maximize });
   const m = POST_WORLD.exec(path);
   if (!m) return NextResponse.json({ error: "not found" }, { status: 404 });
   if (m[2] === "delete") return call("POST", path, { confirm: body.confirm });
   if (m[2] === "players") return call("POST", path, { players: body.players });
   if (m[2] === "access") return call("POST", path, { open: body.open });
   if (m[2] === "restore") return call("POST", path, { backup: body.backup });
+  if (m[2] === "tune") return call("POST", path, { changes: body.changes });
   return call("POST", path, {});
 }

@@ -29,8 +29,14 @@ KEEP = {"manual": 10, "auto": 10, "safety": 3}   # backups kept per world, oldes
 STAGING = Path("/srv/mc-staging")   # root-only scratch space for restores
 LOCK_FILE = "/run/mc-gate.lock"     # shared with mc-gate: one change at a time
 BACKUP_RE = re.compile(r"^[a-z0-9-]{1,24}-(\d{8}T\d{6}Z)-(manual|auto|safety)\.tar\.gz$")
-HEAP = "4G"
-MEM_MAX = "5G"                      # systemd hard cap: heap + JVM overhead
+MODES = ("shared", "single")
+CONFIG_FILE = Path("/etc/mc-launcher/config.json")   # {"mode": "shared" | "single"}
+SHARED_HEAP_MB, SHARED_MEM_MB = 4096, 5120           # per world in shared mode (heap, systemd hard cap)
+RESERVE_MB = 1536                   # kept for the OS, API, Caddy and the sampler in single mode
+JVM_OVERHEAD_MB = 1024              # JVM memory outside the heap
+LAUNCHER = "/opt/mc-launcher/mc-world"
+STATS_DIR = Path("/var/lib/mc-stats")           # root-only, one json file per world
+CGROUP_DIR = Path("/sys/fs/cgroup/system.slice")
 
 NAME_RE = re.compile(r"^[a-z0-9-]{1,24}$")
 PLAYER_RE = re.compile(r"^[A-Za-z0-9_]{3,16}$")
@@ -70,13 +76,26 @@ SETTINGS = {
     "cheats": ("bool", False),
     "backup_hours": ("int", 24, 0, 168),
     "max_players": ("int", 20, 1, 50),
-    "view_distance": ("int", 10, 3, 16),
-    "simulation_distance": ("int", 10, 3, 12),
+    "view_distance": ("int", 10, 3, 32),
+    "simulation_distance": ("int", 10, 3, 32),
     "idle_kick": ("int", 0, 0, 120),
+    "auto_view": ("bool", False),               # let the launcher pick view distance at each start
+    "auto_view_max": ("int", 16, 4, 32),        # ceiling for auto mode
     **{k: ("bool", v) for k, v in GAMERULES_BOOL.items()},
     **{k: ("int", *v) for k, v in GAMERULES_INT.items()},
 }
 PACK = "locked-rules"
+
+
+def setting_ok(key, v):
+    kind, _default, *extra = SETTINGS[key]
+    if kind == "bool":
+        return type(v) is bool
+    if kind == "int":
+        return type(v) is int and extra[0] <= v <= extra[1]
+    if kind == "choice":
+        return isinstance(v, str) and v in extra[0]
+    return isinstance(v, str) and re.fullmatch(extra[0], v) is not None
 
 
 def validate_settings(given, hardcore):
@@ -86,21 +105,13 @@ def validate_settings(given, hardcore):
     out = {}
     for key, (kind, default, *extra) in SETTINGS.items():
         v = given.get(key, default)
-        if kind == "bool":
-            ok = type(v) is bool
-        elif kind == "int":
-            ok = type(v) is int and extra[0] <= v <= extra[1]
-        elif kind == "choice":
-            ok = isinstance(v, str) and v in extra[0]
-        else:
-            ok = isinstance(v, str) and re.fullmatch(extra[0], v) is not None
-        if not ok:
+        if not setting_ok(key, v):
             raise ValueError(f"invalid value for {key}")
         out[key] = v
     if hardcore and out["gamemode"] != "survival":
         raise ValueError("hardcore worlds must be survival")
-    if out["cheats"] and out["gamemode"] != "creative":
-        raise ValueError("cheats are only available in creative worlds")
+    if out["cheats"] and hardcore:
+        raise ValueError("cheats are not available in hardcore worlds")
     return out
 
 
@@ -156,6 +167,47 @@ ALLOWED_HOSTS = {"piston-meta.mojang.com", "piston-data.mojang.com",
                  "launcher.mojang.com", "api.mojang.com"}
 PROFILE_URL = "https://api.mojang.com/users/profiles/minecraft/"
 
+
+def read_config():
+    try:
+        data = json.loads(CONFIG_FILE.read_text())
+        if isinstance(data, dict) and data.get("mode") in MODES:
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"mode": "shared"}
+
+def write_config(mode):
+    CONFIG_FILE.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    tmp = CONFIG_FILE.with_name(".config.tmp")
+    tmp.write_text(json.dumps({"mode": mode}) + "\n")
+    os.replace(tmp, CONFIG_FILE)
+
+def mem_total_mb():
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+def limits(mode=None):
+    """(heap MB, systemd memory cap MB) for one world."""
+    if (mode or read_config()["mode"]) == "single":
+        mem_max = (mem_total_mb() - RESERVE_MB) // 512 * 512
+        if mem_max > SHARED_MEM_MB:
+            return mem_max - JVM_OVERHEAD_MB, mem_max
+    return SHARED_HEAP_MB, SHARED_MEM_MB
+
+def max_running():
+    return 1 if read_config()["mode"] == "single" else MAX_RUNNING
+
+def mode_info():
+    mode = read_config()["mode"]
+    return {"mode": mode, "max_running": max_running(), "heap_mb": limits(mode)[0],
+            "shared_heap_mb": limits("shared")[0], "single_heap_mb": limits("single")[0],
+            "mem_total_mb": mem_total_mb(), "cores": os.cpu_count() or 1}
 
 def die(msg):
     print(f"error: {msg}", file=sys.stderr)
@@ -408,6 +460,7 @@ def teardown(name, user, port):
     subprocess.run(["chattr", "-R", "-i", str(wdir)], capture_output=True)
     shutil.rmtree(wdir, ignore_errors=True)
     shutil.rmtree(backup_dir(name), ignore_errors=True)   # delete removes backups too
+    (STATS_DIR / f"{name}.json").unlink(missing_ok=True)
     subprocess.run(["userdel", user], capture_output=True)
 
 
@@ -443,6 +496,7 @@ def render_properties(port, difficulty, hardcore, open_join, settings):
 
 
 def render_unit(name, user, wdir):
+    heap, mem_max = limits()
     return f"""[Unit]
 Description=Minecraft world {name}
 After=network-online.target
@@ -453,13 +507,14 @@ Type=simple
 User={user}
 Group={user}
 WorkingDirectory={wdir}
-ExecStart={JAVA} -Xms1G -Xmx{HEAP} -jar server.jar --nogui
+ExecStartPre=+{LAUNCHER} autotune {name}
+ExecStart={JAVA} -Xms1G -Xmx{heap}M -jar server.jar --nogui
 StandardInput=null
 SuccessExitStatus=0 143
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=120
-MemoryMax={MEM_MAX}
+MemoryMax={mem_max}M
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
@@ -525,15 +580,24 @@ def create_world(args, user, port, info, jar, players):
 
 # ---------- lifecycle ----------
 
+def unit_runs_autotune(name):
+    try:
+        return "autotune" in (UNIT_DIR / unit_name(name)).read_text()
+    except OSError:
+        return False
+
+
 def cmd_start(name):
     if is_running(name):
         print(f"{name} is already running")
         return
-    if running_count() >= MAX_RUNNING:
-        die(f"{MAX_RUNNING} worlds already running; stop one first")
+    if running_count() >= max_running():
+        die(f"{max_running()} world{'s' if max_running() > 1 else ''} already running; stop one first")
     for other in world_names():               # a crashed world must not also start at boot
         if not is_running(other):
             run("systemctl", "disable", unit_name(other))
+    if not unit_runs_autotune(name):
+        cmd_autotune(name)
     run("systemctl", "enable", "--now", unit_name(name))
     print(f"started {name}")
 
@@ -545,6 +609,8 @@ def cmd_stop(name):
 
 def cmd_restart(name):
     if is_running(name):
+        if not unit_runs_autotune(name):
+            cmd_autotune(name)
         run("systemctl", "restart", unit_name(name))
         print(f"restarted {name}")
     else:
@@ -723,6 +789,368 @@ def cmd_restore(name, backup):
             run("systemctl", "start", unit_name(name))
     print(f"restored {name} from {backup}")
 
+
+# ---------- live tuning, sampling, reports, auto mode ----------
+# Only operational settings can change after creation. Game rules, difficulty, game mode
+# and world generation stay locked. A restart is needed because the server reads
+# server.properties only at startup. Restarting a hardcore world does not revive anyone
+# (force-gamemode is off there).
+
+TUNABLE = {                     # setting -> server.properties key (None: launcher only)
+    "max_players": "max-players",
+    "view_distance": "view-distance",
+    "simulation_distance": "simulation-distance",
+    "idle_kick": "player-idle-timeout",
+    "motd": "motd",
+    "auto_view": None,
+    "auto_view_max": None,
+}
+WARMUP_S = 300          # ignore the first minutes after a start: JVM and chunk loading skew everything
+MIN_ONLINE_SAMPLES = 30  # minutes with players on, at the current distances, before auto mode acts
+KEEP_CONFIGS = 12       # distinct (view, simulation) combinations remembered per world
+AUTO_MIN_VIEW, AUTO_STEP = 4, 2
+# Starting estimates. The report prints the measured numbers so these can be checked.
+HEAP_SHARE = 0.75       # share of the heap that players may use
+BASE_MB = 800           # heap used by an empty vanilla world
+OVERHEAD_MB = 500       # JVM memory outside the heap
+CHUNK_MB = 0.12         # heap per loaded chunk, used only until real per-player data exists
+CPU_HOT = 0.85          # fraction of a world's CPU share at which auto mode stops raising
+CPU_PLAN = 0.70         # projected CPU fraction that auto mode will plan for
+
+
+def chunks(view):
+    return (2 * view + 1) ** 2
+
+
+def parse_changes(raw):
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("nothing to change")
+    for key, v in raw.items():
+        if key not in TUNABLE:
+            raise ValueError(f"{key} is locked and cannot be changed after creation")
+        if not setting_ok(key, v):
+            raise ValueError(f"invalid value for {key}")
+    return raw
+
+
+def set_properties(text, updates):
+    seen, out = set(), []
+    for line in text.splitlines():
+        key = line.split("=", 1)[0]
+        if key in updates:
+            out.append(f"{key}={updates[key]}")
+            seen.add(key)
+        else:
+            out.append(line)
+    out += [f"{k}={v}" for k, v in updates.items() if k not in seen]
+    return "\n".join(out) + "\n"
+
+
+def write_settings(name, changes):
+    """Update rules.json and server.properties. The caller decides about restarting."""
+    rules = read_rules(name)
+    if not rules:
+        raise RuntimeError("world has no rules.json")
+    wdir = world_dir(name)
+    updates = {}
+    for key, v in changes.items():
+        prop = TUNABLE[key]
+        if prop:
+            updates[prop] = (v or "A Minecraft Server") if key == "motd" else v
+    rules["settings"] = {**rules.get("settings", {}), **changes}
+    if updates:
+        props = set_properties((wdir / "server.properties").read_text(), updates)
+        swap_in(wdir / "server.properties", lambda t: t.write_text(props))
+    swap_in(wdir / "rules.json", lambda t: t.write_text(json.dumps(rules, indent=2) + "\n"))
+
+
+def cmd_tune(name, raw):
+    try:
+        changes = parse_changes(json.loads(raw))
+    except ValueError as e:
+        die(str(e))
+    current = read_rules(name).get("settings", {})
+    # choosing a view distance by hand turns auto mode off, unless the request says otherwise
+    if "view_distance" in changes and "auto_view" not in changes:
+        changes = {**changes, "auto_view": False}
+    changes = {k: v for k, v in changes.items() if current.get(k, SETTINGS[k][1]) != v}
+    if not changes:
+        print(f"{name}: nothing to change")
+        return
+    was_running = is_running(name)
+    if was_running:
+        run("systemctl", "stop", unit_name(name))    # properties are only read at startup
+    try:
+        write_settings(name, changes)
+    finally:
+        if was_running:
+            run("systemctl", "start", unit_name(name))
+    print(f"{name}: " + ", ".join(f"{k}={v}" for k, v in changes.items())
+          + (" (restarted)" if was_running else " (applies at next start)"))
+
+
+# --- stats ---
+
+def load_stats(name):
+    try:
+        data = json.loads((STATS_DIR / f"{name}.json").read_text())
+        if isinstance(data, dict) and isinstance(data.get("configs"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"first": None, "samples": 0, "peak_players": 0, "last": None,
+            "last_auto": None, "configs": {}}
+
+
+def save_stats(name, data):
+    STATS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = STATS_DIR / f".{name}.tmp"
+    tmp.write_text(json.dumps(data, separators=(",", ":")))
+    os.replace(tmp, STATS_DIR / f"{name}.json")
+
+
+def cgroup_value(name, fname, key):
+    try:
+        for line in (CGROUP_DIR / unit_name(name) / fname).read_text().splitlines():
+            k, _, v = line.partition(" ")
+            if k == key:
+                return int(v)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def measure(name):
+    """One reading: players, anonymous memory (heap and JVM, no file cache), CPU counter."""
+    port = read_rules(name).get("port")
+    if not port or state(name) != "active":
+        return None
+    players = players_online(port)
+    anon = cgroup_value(name, "memory.stat", "anon")
+    cpu = cgroup_value(name, "cpu.stat", "usage_usec")
+    if players is None or anon is None or cpu is None:
+        return None
+    r = subprocess.run(["systemctl", "show", unit_name(name), "-p", "ActiveEnterTimestampMonotonic"],
+                       capture_output=True, text=True)
+    mono = r.stdout.strip().partition("=")[2]
+    uptime = time.monotonic() - int(mono) / 1e6 if mono.isdigit() and int(mono) else 0
+    return {"players": players, "anon_mb": anon / (1 << 20), "cpu_usec": cpu, "uptime_s": uptime}
+
+
+def record(name, m, now):
+    data = load_stats(name)
+    last, data["last"] = data.get("last"), {"t": now, "cpu_usec": m["cpu_usec"]}
+    usable = (m["uptime_s"] >= WARMUP_S and last and m["cpu_usec"] >= last["cpu_usec"]
+              and 0 < now - last["t"] <= 180)
+    if usable:
+        s = read_rules(name).get("settings", {})
+        view = s.get("view_distance", SETTINGS["view_distance"][1])
+        sim = s.get("simulation_distance", SETTINGS["simulation_distance"][1])
+        cpu = (m["cpu_usec"] - last["cpu_usec"]) / 1e6 / (now - last["t"])   # cores busy
+        cfg = data["configs"].setdefault(f"{view}x{sim}", {"view": view, "sim": sim, "buckets": {}})
+        cfg["used"] = now
+        b = cfg["buckets"].setdefault(str(min(m["players"], 99)), {
+            "n": 0, "mb": 0.0, "mb_min": None, "mb_max": 0.0, "cpu": 0.0, "cpu_max": 0.0})
+        b["n"] += 1
+        b["mb"] += m["anon_mb"]
+        b["mb_min"] = m["anon_mb"] if b["mb_min"] is None else min(b["mb_min"], m["anon_mb"])
+        b["mb_max"] = max(b["mb_max"], m["anon_mb"])
+        b["cpu"] += cpu
+        b["cpu_max"] = max(b["cpu_max"], cpu)
+        data["samples"] += 1
+        data["first"] = data["first"] or now
+        data["peak_players"] = max(data["peak_players"], m["players"])
+        if len(data["configs"]) > KEEP_CONFIGS:
+            oldest = min(data["configs"], key=lambda k: data["configs"][k].get("used", 0))
+            del data["configs"][oldest]
+    save_stats(name, data)
+
+
+def cmd_sample():
+    """Run every minute by mc-sample.timer. One bad world must not stop the rest."""
+    now = time.time()
+    for name in world_names():
+        try:
+            m = measure(name)
+            if m:
+                record(name, m, now)
+        except (Exception, SystemExit) as e:
+            print(f"sample of {name} failed: {e!r}", file=sys.stderr)
+
+
+# --- report and recommendation ---
+
+def heap_mb(name):
+    try:
+        m = re.search(r"-Xmx(\d+)([MG])", (UNIT_DIR / unit_name(name)).read_text())
+    except OSError:
+        m = None
+    return int(m[1]) * (1024 if m[2] == "G" else 1) if m else 4096
+
+
+def summarise(cfg):
+    rows = sorted(((int(n), b) for n, b in cfg["buckets"].items()), key=lambda x: x[0])
+    online = [(n, b) for n, b in rows if n >= 1]
+    out = {"view_distance": cfg["view"], "simulation_distance": cfg["sim"],
+           "samples": sum(b["n"] for _, b in rows),
+           "online_samples": sum(b["n"] for _, b in online),
+           "avg_players_online": None, "idle_mb": None, "idle_is_floor": False,
+           "ram_per_player_mb": None, "peak_mb": round(max((b["mb_max"] for _, b in rows), default=0)),
+           "cpu_idle": None, "cpu_per_player": None,
+           "cpu_peak": round(max((b["cpu_max"] for _, b in rows), default=0), 2),
+           "by_players": [{"players": n, "samples": b["n"], "avg_mb": round(b["mb"] / b["n"]),
+                           "max_mb": round(b["mb_max"]), "avg_cpu": round(b["cpu"] / b["n"], 2)}
+                          for n, b in rows if b["n"]]}
+    if out["online_samples"]:
+        out["avg_players_online"] = round(
+            sum(n * b["n"] for n, b in online) / out["online_samples"], 2)
+    idle = dict(rows).get(0)
+    idle_mb = idle_cpu = None
+    if idle and idle["n"] >= 5:
+        idle_mb, idle_cpu = idle["mb"] / idle["n"], idle["cpu"] / idle["n"]
+    elif rows:                      # nobody was ever seen at zero players: lowest reading is the floor
+        idle_mb, out["idle_is_floor"] = min(b["mb_min"] for _, b in rows), True
+    if idle_mb is not None:
+        out["idle_mb"] = round(idle_mb)
+    out["cpu_idle"] = None if idle_cpu is None else round(idle_cpu, 2)
+    pairs = [(n, b) for n, b in online if b["n"] >= 5]
+    if pairs:
+        w = sum(b["n"] for _, b in pairs)
+        if idle_mb is not None:
+            out["ram_per_player_mb"] = round(max(0.0, sum(
+                (b["mb"] / b["n"] - idle_mb) / n * b["n"] for n, b in pairs) / w), 1)
+        if idle_cpu is not None:
+            out["cpu_per_player"] = round(max(0.0, sum(
+                (b["cpu"] / b["n"] - idle_cpu) / n * b["n"] for n, b in pairs) / w), 3)
+    return out
+
+
+def recommend(rep, s):
+    cur, c = rep["view_distance"], rep["current"]
+    cap = s.get("auto_view_max", SETTINGS["auto_view_max"][1])
+    if not c or c["online_samples"] < MIN_ONLINE_SAMPLES:
+        have = c["online_samples"] if c else 0
+        return {"view_distance": None, "reasons": [
+            f"Not enough data yet: {have} of {MIN_ONLINE_SAMPLES} minutes with players online "
+            f"at view {cur} / simulation {rep['simulation_distance']}."]}
+    planned = max(2, min(s.get("max_players", SETTINGS["max_players"][1]), rep["peak_players"] + 1))
+    measured = c["ram_per_player_mb"]
+    per_chunk = measured / chunks(cur) if measured else CHUNK_MB
+    budget = rep["heap_mb"] * HEAP_SHARE - BASE_MB
+    v_ram = max((v for v in range(3, 33) if planned * per_chunk * chunks(v) <= budget), default=3)
+    target = max(AUTO_MIN_VIEW, min(v_ram, cap))
+    reasons = [f"RAM would allow view {v_ram} for {planned} players "
+               f"({'measured' if measured else 'estimated'} {per_chunk * chunks(cur):.0f} MB per player at view {cur})."]
+    cores = rep["cores_per_world"]
+    cpu_proj = (c["cpu_idle"] + planned * c["cpu_per_player"]
+                if c["cpu_idle"] is not None and c["cpu_per_player"] is not None else None)
+    if target > cur and (c["cpu_peak"] >= CPU_HOT * cores or (cpu_proj or 0) > CPU_PLAN * cores):
+        target = cur
+        reasons.append(f"CPU is the limit (peak {c['cpu_peak']} of {cores:g} cores), so view distance "
+                       "is held. Lowering simulation distance frees CPU.")
+    if c["peak_mb"] >= rep["heap_mb"] + OVERHEAD_MB:
+        reasons.append("Memory peaked at the JVM ceiling. The JVM fills its heap with garbage it has "
+                       "not collected yet, so the per-player RAM figure is an upper bound.")
+    return {"view_distance": target, "planned_players": planned, "ram_view_limit": v_ram,
+            "reasons": reasons}
+
+
+def build_report(name):
+    s = read_rules(name).get("settings", {})
+    data = load_stats(name)
+    view = s.get("view_distance", SETTINGS["view_distance"][1])
+    sim = s.get("simulation_distance", SETTINGS["simulation_distance"][1])
+    cfgs = sorted(data["configs"].values(), key=lambda c: c.get("used", 0), reverse=True)
+    history = [summarise(c) for c in cfgs]
+    rep = {"world": name, "mode": read_config()["mode"], "view_distance": view, "simulation_distance": sim,
+           "max_players": s.get("max_players", SETTINGS["max_players"][1]),
+           "auto_view": bool(s.get("auto_view")),
+           "auto_view_max": s.get("auto_view_max", SETTINGS["auto_view_max"][1]),
+           "heap_mb": heap_mb(name),
+           "cores_per_world": (os.cpu_count() or 2) / max_running(),
+           "samples": data["samples"], "observed_hours": round(data["samples"] / 60, 1),
+           "peak_players": data["peak_players"],
+           "current": next((h for h in history if h["view_distance"] == view
+                            and h["simulation_distance"] == sim), None),
+           "history": history, "last_auto": data.get("last_auto")}
+    rep["recommendation"] = recommend(rep, s)
+    return rep
+
+
+def cmd_report(name):
+    print(json.dumps(build_report(name), indent=2))
+
+
+def cmd_autotune(name):
+    """Runs before every start of a world with auto_view on. Raises view distance by at most
+    AUTO_STEP per start when the stats support it; lowers it at once when they do not.
+    Never fails: a broken stats file must not stop a world from starting. No lock: it runs
+    while the caller (gate or boot) already holds or does not need it."""
+    try:
+        s = read_rules(name).get("settings", {})
+        if not s.get("auto_view"):
+            return
+        cur = s.get("view_distance", SETTINGS["view_distance"][1])
+        cap = s.get("auto_view_max", SETTINGS["auto_view_max"][1])
+        rec = build_report(name)["recommendation"]
+        target = rec["view_distance"]
+        if target is None:
+            target = min(cur, cap)          # no data: keep what is set, but respect the ceiling
+        new = min(target, cur + AUTO_STEP) if target > cur else target
+        new = max(AUTO_MIN_VIEW, min(new, cap))
+        if new == cur:
+            return
+        write_settings(name, {"view_distance": new})
+        data = load_stats(name)
+        data["last_auto"] = {"t": int(time.time()), "from": cur, "to": new,
+                             "reason": " ".join(rec["reasons"])}
+        save_stats(name, data)
+        print(f"autotune {name}: view distance {cur} -> {new}")
+    except (Exception, SystemExit) as e:
+        print(f"autotune {name} skipped: {e!r}", file=sys.stderr)
+
+
+# ---------- resource mode ----------
+
+def rewrite_units():
+    """Regenerate every world's service file from the current mode (also upgrades old worlds)."""
+    for n in world_names():
+        (UNIT_DIR / unit_name(n)).write_text(render_unit(n, f"mc-{n}", world_dir(n)))
+    run("systemctl", "daemon-reload")
+
+def cmd_mode(single_name, maximize):
+    """shared: up to MAX_RUNNING worlds, a fixed slice of RAM each.
+    single: one world runs and gets the RAM and CPU of the whole machine."""
+    mode = "single" if single_name else "shared"
+    if single_name and not world_dir(single_name).is_dir():
+        die("no such world")
+    was_running = [n for n in world_names() if is_running(n)]
+    # stop first: lowering the memory cap under a running JVM would get it killed
+    for n in was_running:
+        run("systemctl", "stop", unit_name(n))
+    try:
+        write_config(mode)
+        rewrite_units()
+        if single_name and maximize:
+            cur = read_rules(single_name).get("settings", {})
+            want = {"auto_view": True, "auto_view_max": 32,
+                    "view_distance": max(cur.get("view_distance", 10), 16),
+                    "simulation_distance": max(cur.get("simulation_distance", 10), 12)}
+            want = {k: v for k, v in want.items() if cur.get(k, SETTINGS[k][1]) != v}
+            if want:
+                write_settings(single_name, want)
+    finally:
+        if single_name:
+            cmd_start(single_name)
+        else:
+            for n in was_running:
+                run("systemctl", "start", unit_name(n))
+    heap = limits(mode)[0]
+    if single_name:
+        print(f"single-server mode: {single_name} has {heap / 1024:.1f} GB heap "
+              f"and all {os.cpu_count()} cores")
+    else:
+        print(f"shared mode: up to {MAX_RUNNING} worlds, {heap // 1024} GB heap each")
 
 # ---------- automatic backups ----------
 
@@ -954,6 +1382,17 @@ def build_parser():
     rs.add_argument("name")
     rs.add_argument("backup")
     sub.add_parser("autobackup")
+    sub.add_parser("sample")
+    md = sub.add_parser("mode")
+    mm = md.add_mutually_exclusive_group(required=True)
+    mm.add_argument("--single", metavar="WORLD", help="give this world the whole machine")
+    mm.add_argument("--shared", action="store_true", help="back to several worlds at once")
+    md.add_argument("--no-maximize", action="store_true", help="keep the world's distances as they are")
+    for cmd in ("report", "autotune"):
+        sub.add_parser(cmd).add_argument("name")
+    tu = sub.add_parser("tune")
+    tu.add_argument("name")
+    tu.add_argument("--set", required=True, dest="changes", help="JSON object of tunable settings")
     d = sub.add_parser("delete")
     d.add_argument("name")
     d.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
@@ -970,6 +1409,14 @@ def main():
         return
     if args.cmd == "autobackup":
         cmd_autobackup()
+        return
+    if args.cmd == "sample":
+        cmd_sample()
+        return
+    if args.cmd == "mode":
+        if args.single:
+            valid_name(args.single)
+        cmd_mode(args.single, not args.no_maximize)
         return
 
     valid_name(args.name)
@@ -993,8 +1440,8 @@ def main():
             die("at least one player required")
         if args.open and args.access != "flex":
             die("only a flex world can be open to anyone")
-        if running_count() >= MAX_RUNNING:
-            die(f"{MAX_RUNNING} worlds already running; stop one first")
+        if running_count() >= max_running():
+            die(f"{max_running()} world{'s' if max_running() > 1 else ''} already running; stop one first")
         players = [lookup_player(p) for p in args.players]
         port = pick_port()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1030,6 +1477,12 @@ def main():
         cmd_access(args.name, args.open)
     elif args.cmd == "restore":
         cmd_restore(args.name, args.backup)
+    elif args.cmd == "tune":
+        cmd_tune(args.name, args.changes)
+    elif args.cmd == "report":
+        cmd_report(args.name)
+    elif args.cmd == "autotune":
+        cmd_autotune(args.name)
     elif args.cmd == "delete":
         cmd_delete(args.name, args.yes)
 

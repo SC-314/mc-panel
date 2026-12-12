@@ -20,11 +20,13 @@ export const GROUPS: { title: string; fields: Field[] }[] = [
     title: "Game mode and server",
     fields: [
       { key: "gamemode", label: "Game mode", type: "choice", def: "survival", options: ["survival", "creative", "adventure"] },
-      bool("cheats", "Cheats: commands for listed players (creative only)", false),
+      bool("cheats", "Cheats: listed players can run commands (never in hardcore)", false),
       { key: "motd", label: "Server list message", type: "text", def: "", max: 59, pattern: "[A-Za-z0-9 .,!?_\\-]*" },
       int("max_players", "Max players", 20, 1, 50),
-      int("view_distance", "View distance (chunks)", 10, 3, 16),
-      int("simulation_distance", "Simulation distance (chunks)", 10, 3, 12),
+      int("view_distance", "View distance (chunks)", 10, 3, 32),
+      int("simulation_distance", "Simulation distance (chunks)", 10, 3, 32),
+      bool("auto_view", "Auto view distance: pick it from measured usage at each start", false),
+      int("auto_view_max", "Auto view distance ceiling (chunks)", 16, 4, 32),
       int("idle_kick", "Kick idle players after (minutes, 0 = never)", 0, 0, 120),
     ],
   },
@@ -103,4 +105,35 @@ export const PRESETS: { label: string; difficulty: string; hardcore: boolean; se
       advance_time: false, advance_weather: false, tnt_explodes: false, pvp: false },
   },
   { label: "Chill", difficulty: "easy", hardcore: false, settings: { keep_inventory: true, pvp: false, players_sleeping_percentage: 1, mob_griefing: false } },
+  { label: "Survival with cheats", difficulty: "normal", hardcore: false, settings: { cheats: true } },
 ];
+
+export const PRESET_BLURBS: Record<string, string> = {
+  "Vanilla survival": "Normal difficulty, default rules.",
+  Hardcore: "One life. Dead players stay spectators. No backups.",
+  "Creative build": "Flat, peaceful, no mobs, commands on.",
+  Chill: "Easy, keep inventory, no PvP.",
+  "Survival with cheats": "Normal survival where listed players can run commands.",
+};
+
+// Settings the host can still change on a running world. Everything else is locked at creation.
+export const TUNABLE_KEYS = ["max_players", "view_distance", "simulation_distance", "idle_kick", "motd", "auto_view", "auto_view_max"];
+
+export const HINTS: Record<string, string> = {
+  max_players: "Most people allowed on at once.",
+  view_distance: "How far players can see, in chunks. Costs memory and bandwidth.",
+  simulation_distance: "How far from a player mobs, crops and redstone run, in chunks. Costs CPU.",
+  idle_kick: "Kick players who stand still this long. 0 turns it off.",
+  motd: "The line under the server name in the multiplayer list.",
+  auto_view: "At every start the server sets the view distance from what it has measured. Raises it by at most 2 per start.",
+  auto_view_max: "Auto view distance never goes above this.",
+  backup_hours: "How often to back up, but only if someone played since the last one. 0 means manual only.",
+  seed: "Leave blank for a random world.",
+  players_sleeping_percentage: "Share of players that must be in bed to skip the night.",
+  random_tick_speed: "Normal is 3. Higher makes crops and trees grow faster and costs CPU.",
+  fire_spread_radius_around_player: "0 turns fire spread off, -1 means everywhere.",
+};
+
+// Locked-at-creation settings that have no special place in the new-world flow.
+const SPECIAL = new Set(["gamemode", "cheats", "backup_hours", ...TUNABLE_KEYS]);
+export const LOCKED_GROUPS = GROUPS.map((g) => ({ ...g, fields: g.fields.filter((f) => !SPECIAL.has(f.key)) })).filter((g) => g.fields.length > 0);

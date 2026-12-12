@@ -29,7 +29,7 @@ if len(KEY) < 40:
 
 WORLD_RE = re.compile(r"^/v1/worlds/([a-z0-9-]{1,24})(?:/([a-z]+))?$")
 JOB_RE = re.compile(r"^/v1/jobs/([0-9a-f]{32})$")
-POST_ACTIONS = {"start", "stop", "restart", "update", "backup", "delete", "players", "access", "restore"}
+POST_ACTIONS = {"start", "stop", "restart", "update", "backup", "delete", "players", "access", "restore", "tune"}
 
 
 class Limiter:
@@ -199,6 +199,8 @@ class Handler(BaseHTTPRequestHandler):
             name, sub = m.groups()
             if sub is None:
                 return self.relay({"action": "info", "name": name})
+            if sub == "report":
+                return self.relay({"action": "report", "name": name})
             if sub == "logs":
                 try:
                     lines = int(parse_qs(u.query).get("lines", ["100"])[0])
@@ -215,7 +217,10 @@ class Handler(BaseHTTPRequestHandler):
         if body is None:
             return
         req = None
-        if path == "/v1/worlds":
+        if path == "/v1/mode":
+            req = {"action": "mode", "mode": body.get("mode"), "name": body.get("name"),
+                   "maximize": body.get("maximize", True)}
+        elif path == "/v1/worlds":
             req = {"action": "create", "name": body.get("name"), "rules": body.get("rules")}
         else:
             m = WORLD_RE.match(path)
@@ -230,6 +235,8 @@ class Handler(BaseHTTPRequestHandler):
                     req["open"] = body.get("open")
                 if action == "restore":
                     req["backup"] = body.get("backup")
+                if action == "tune":
+                    req["changes"] = body.get("changes")
         if req is None:
             return self.send(404, {"error": "not found"})
         job_id = submit(req)

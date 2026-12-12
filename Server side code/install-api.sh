@@ -93,6 +93,30 @@ systemctl daemon-reload
 systemctl enable --now mc-backup.timer >/dev/null 2>&1
 systemctl is-active --quiet mc-backup.timer || { echo "backup timer failed to start" >&2; exit 1; }
 
+echo "== usage sampling =="
+# One reading a minute per running world: players, memory, CPU. Feeds the report and auto mode.
+install -d -m 0700 -o root -g root /var/lib/mc-stats
+cat > /etc/systemd/system/mc-sample.service <<'EOF'
+[Unit]
+Description=Sample Minecraft world usage
+[Service]
+Type=oneshot
+ExecStart=/opt/mc-launcher/mc-world sample
+EOF
+cat > /etc/systemd/system/mc-sample.timer <<'EOF'
+[Unit]
+Description=Sample Minecraft world usage every minute
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now mc-sample.timer >/dev/null 2>&1
+systemctl is-active --quiet mc-sample.timer || { echo "sample timer failed to start" >&2; exit 1; }
+
 echo "== firewall 80/443 =="
 open_port() {
   local port="$1"
@@ -157,7 +181,7 @@ echo
 echo "API:  https://${HOST}"
 if [ -n "$NEWKEY" ]; then
   echo "KEY:  $NEWKEY"
-  echo "      copy it into a password manager now; it goes into Vercel in step 4"
+  echo "      copy it into a password manager now; it goes into Vercel in step 2 of the README"
 else
   echo "KEY:  unchanged (sudo cat /etc/mc-api/key)"
 fi

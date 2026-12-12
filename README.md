@@ -44,7 +44,7 @@ possible if picked at creation, and never in hardcore.
 
 Every world is created with:
 
-- **No operators, commands or command blocks**, except in creative worlds created with cheats on.
+- **No operators, commands or command blocks**, except in non-hardcore worlds created with cheats on (survival, adventure or creative). Cheats are never available in hardcore.
 - **No RCON.**
 - **Player access** is picked at creation: locked list, editable list, or switchable between list and open.
 - **Locked config.** `server.properties` files are made immutable (`chattr +i`) so they can't be edited while running.
@@ -114,6 +114,22 @@ sudo bash lockdown.sh
 ```
 
 ---
+
+## Tuning, usage stats and auto view distance
+
+Game rules, difficulty, game mode, cheats and world generation are locked at creation. Operational settings are not, and they work on every world including hardcore. Restarting a hardcore world does not revive anyone, because `force-gamemode` is off there.
+
+Changeable any time from **Tune** in the panel: max players, view distance, simulation distance, idle kick, server list message, and the auto mode switches. The world restarts to apply a change, which kicks anyone online.
+
+**Usage stats.** `mc-sample.timer` takes one reading a minute per running world: players online, anonymous memory (heap and JVM, not file cache) and CPU. Readings are grouped by players online and by the view/simulation distance in force, so numbers from different settings are never mixed. The first 5 minutes after each start are ignored. Stats live in `/var/lib/mc-stats` and are deleted with the world. **Report** in the panel shows them, and what view distance they support.
+
+**Auto view distance** (`auto_view`). Before every start of the world (boot, crash restart, panel start/restart) the launcher reads the stats and sets the view distance. It rises by at most 2 per start, never above `auto_view_max`, and each step needs 30 minutes with players online at the new setting before the next. It drops at once if RAM or the ceiling requires. It never touches simulation distance, and holds the view distance if CPU is the limit. With no data it changes nothing. Setting a view distance by hand turns auto mode off.
+
+Read the numbers with care. The JVM keeps memory it has not collected yet, so RAM per player is an upper bound, and on a 2 core VM CPU usually runs out before RAM does. The constants at the top of the tuning section in `mc-world` (`HEAP_SHARE`, `BASE_MB`, `CHUNK_MB`, `CPU_HOT`) are starting estimates.
+
+**Single-server mode.** By default up to 2 worlds run at once, each with a 4 GB heap. Single-server mode lets only one world run and sizes its heap from the machine's RAM minus a reserve for the OS, API and Caddy (about 8.5 GB on the 12 GB VM). The CPU is no longer shared either. Switching rewrites every world's service file, stops running worlds, and starts the chosen one. By default it also raises that world's view distance to at least 16 and simulation distance to at least 12, and turns on auto view distance with a ceiling of 32. Switching back restarts whatever was running, at 4 GB each.
+
+**After lockdown none of this code can be updated.** Install it and let `mc-sample.timer` collect data before you run `lockdown.sh`.
 
 ## Maintenance
 
