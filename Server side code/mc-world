@@ -887,6 +887,8 @@ def cmd_access(name, open_join):
     rules = read_rules(name)
     if rules.get("access") != "flex":
         die("this world cannot be switched between open and listed")
+    if not open_join and not rules.get("players"):
+        die("add at least one player first (Players button)")
     rules["open"] = open_join
     wdir = world_dir(name)
     lines = (wdir / "server.properties").read_text().splitlines()
@@ -928,8 +930,8 @@ def build_parser():
     c.add_argument("name")
     c.add_argument("--difficulty", choices=DIFFICULTIES, required=True)
     c.add_argument("--hardcore", action="store_true")
-    c.add_argument("--players", type=parse_players, required=True,
-                   help="comma-separated whitelist")
+    c.add_argument("--players", type=parse_players, default=[],
+                   help="comma-separated whitelist (optional if --open)")
     c.add_argument("--access", choices=ACCESS_MODES, default="editable")
     c.add_argument("--open", action="store_true", help="start open to anyone (flex only)")
     c.add_argument("--settings", default="{}", help="JSON object, see SETTINGS")
@@ -987,6 +989,8 @@ def main():
             die(str(e))
         if args.hardcore and args.backups:
             die("hardcore worlds cannot be restored, so they have no backups")
+        if not args.players and not args.open:
+            die("at least one player required")
         if args.open and args.access != "flex":
             die("only a flex world can be open to anyone")
         if running_count() >= MAX_RUNNING:

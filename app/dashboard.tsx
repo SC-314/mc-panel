@@ -455,12 +455,12 @@ export default function Dashboard({ host }: { host: string }) {
           </label>
         )}
         <label>
-          Whitelisted players (comma separated)
+          Whitelisted players (comma separated){form.access === "flex" && form.open && " - optional"}
           <input
             value={form.players}
             placeholder="player1, player2"
             onChange={(e) => setForm({ ...form, players: e.target.value })}
-            required
+            required={!(form.access === "flex" && form.open)}
           />
         </label>
         <label className="check">

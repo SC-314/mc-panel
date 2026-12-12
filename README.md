@@ -126,7 +126,7 @@ sudo bash lockdown.sh
 ## Security notes
 
 - The API key is the only thing protecting the API. Keep it out of the repo.
-- The website's login has a weak rate limit (`TODO`: fix in the website code, which doesn't need root).
+- The website login is a PIN (`PANEL_PIN`), with a basic per-address limit on wrong tries. Anyone who guesses it controls the panel.
 - The `sslip.io` hostname is derived from the public IP. It is not secret.
 
 ### Note: the extra `opc` user

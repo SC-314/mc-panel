@@ -77,7 +77,8 @@ def validate_rules(r):
         raise Fail("invalid access mode")
     if r["open"] and r["access"] != "flex":
         raise Fail("only a flex world can be open to anyone")
-    validate_players(r["players"])
+    if not (r["open"] and r["players"] == []):     # an open world may start with no list
+        validate_players(r["players"])
     try:
         mcw.validate_settings(r["settings"], r["hardcore"])
     except ValueError as e:
@@ -149,10 +150,12 @@ def handle(req):
     if action == "create":
         rules = validate_rules(req.get("rules"))
         args = ["create", name, "--difficulty", rules["difficulty"],
-                "--players", ",".join(rules["players"]), "--access", rules["access"],
+                "--access", rules["access"],
                 "--settings", json.dumps(rules["settings"])]
         if rules["open"]:
             args.append("--open")
+        if rules["players"]:
+            args += ["--players", ",".join(rules["players"])]
         if rules["hardcore"]:
             args.append("--hardcore")
         if not rules["allow_updates"]:

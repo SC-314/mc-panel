@@ -3,8 +3,7 @@
 import { useState } from "react";
 
 export default function Login() {
-  const [password, setPassword] = useState("");
-  const [code, setCode] = useState("");
+  const [pin, setPin] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -15,15 +14,18 @@ export default function Login() {
     const res = await fetch("/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password, code }),
+      body: JSON.stringify({ pin }),
     }).catch(() => null);
     if (res?.ok) {
       window.location.href = "/";
       return;
     }
-    setError(res?.status === 401 ? "Invalid credentials." : "Something went wrong.");
-    setPassword("");
-    setCode("");
+    setError(
+      res?.status === 401 ? "Wrong PIN."
+        : res?.status === 429 ? "Too many tries. Wait 15 minutes."
+        : "Something went wrong.",
+    );
+    setPin("");
     setBusy(false);
   }
 
@@ -32,24 +34,14 @@ export default function Login() {
       <form className="card" onSubmit={submit}>
         <h1>Sign in</h1>
         <label>
-          Password
+          PIN
           <input
             type="password"
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-          />
-        </label>
-        <label>
-          Authenticator code
-          <input
             inputMode="numeric"
-            autoComplete="one-time-code"
-            pattern="[0-9]{6}"
-            maxLength={6}
-            value={code}
-            onChange={(e) => setCode(e.target.value)}
+            autoFocus
+            maxLength={20}
+            value={pin}
+            onChange={(e) => setPin(e.target.value)}
             required
           />
         </label>

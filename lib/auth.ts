@@ -1,4 +1,4 @@
-import { createHmac, scryptSync, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import { SignJWT, jwtVerify } from "jose";
 import { cookies } from "next/headers";
 
@@ -12,51 +12,10 @@ function env(name: string): string {
 }
 const secretKey = () => new TextEncoder().encode(env("SESSION_SECRET"));
 
-export function checkPassword(pw: string): boolean {
-  const [saltHex, hashHex] = env("PANEL_PASSWORD_HASH").split(":");
-  const expected = Buffer.from(hashHex, "hex");
-  const actual = scryptSync(pw, Buffer.from(saltHex, "hex"), expected.length);
-  return timingSafeEqual(actual, expected);
-}
-
-function base32Decode(s: string): Buffer {
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-  let bits = 0;
-  let value = 0;
-  const out: number[] = [];
-  for (const c of s.replace(/=+$/, "").toUpperCase()) {
-    const i = alphabet.indexOf(c);
-    if (i < 0) throw new Error("bad base32 secret");
-    value = (value << 5) | i;
-    bits += 5;
-    if (bits >= 8) {
-      out.push((value >>> (bits - 8)) & 0xff);
-      bits -= 8;
-    }
-  }
-  return Buffer.from(out);
-}
-
-function hotp(key: Buffer, counter: number): string {
-  const buf = Buffer.alloc(8);
-  buf.writeBigUInt64BE(BigInt(counter));
-  const h = createHmac("sha1", key).update(buf).digest();
-  const o = h[h.length - 1] & 0xf;
-  const code =
-    (((h[o] & 0x7f) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3]) % 1_000_000;
-  return code.toString().padStart(6, "0");
-}
-
-export function checkTotp(code: string): boolean {
-  if (!/^\d{6}$/.test(code)) return false;
-  const key = base32Decode(env("PANEL_TOTP_SECRET"));
-  const step = Math.floor(Date.now() / 30000);
-  let ok = false;
-  for (const d of [-1, 0, 1]) {
-    // no early exit: every window is always compared
-    if (timingSafeEqual(Buffer.from(hotp(key, step + d)), Buffer.from(code))) ok = true;
-  }
-  return ok;
+export function checkPin(pin: string): boolean {
+  const expected = Buffer.from(env("PANEL_PIN"));
+  const actual = Buffer.from(pin);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
 export async function startSession(): Promise<void> {
