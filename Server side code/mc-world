@@ -1288,10 +1288,17 @@ def cmd_update(name):
 
 def cmd_players(name, players):
     """Replace the whitelist. Touches only whitelist.json and the players field of rules.json."""
-    resolved = [lookup_player(p) for p in players]   # validate with Mojang before changing anything
     rules = read_rules(name)
     if rules.get("access", "editable") == "locked":
         die("the player list of this world is locked")
+    # Players already on the whitelist keep their stored UUID. Re-resolving their names
+    # would break after a rename (old name gone) or whitelist a stranger who took the name.
+    try:
+        current = json.loads((world_dir(name) / "whitelist.json").read_text())
+    except (OSError, ValueError):
+        current = []
+    known = {e["name"].lower(): e for e in current if "uuid" in e and "name" in e}
+    resolved = [known.get(p.lower()) or lookup_player(p) for p in players]   # only new names hit Mojang
     rules["players"] = [p["name"] for p in resolved]
     wdir = world_dir(name)
     was_running = is_running(name)
