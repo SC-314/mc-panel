@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, isUp, sleep, type Activity, type ModeInfo, type Run, type World } from "./client";
 import ModePanel from "./mode-panel";
 import NewWorld from "./new-world";
+import OneDrivePanel from "./onedrive-panel";
 import { useConfirm } from "./ui";
 import WorldCard from "./world-card";
 
@@ -92,6 +93,7 @@ export default function Dashboard({ host }: { host: string }) {
 
       {worlds && info && view === "list" && (
         <>
+          <OneDrivePanel />
           <ModePanel info={info} worlds={worlds} busy={busy} run={run} ask={ask} />
           {worlds.length === 0 ? (
             <section className="empty">

@@ -20,6 +20,13 @@ export type World = {
   memory_mb: number | null;
   uptime_s: number | null;
   last_backup: string | null;
+  cloud?: { versions: number; pending: boolean; error: string | null; restore_blocked: string | null } | null;
+};
+export type OneDriveStatus = {
+  linked: boolean;
+  account: string;
+  folder: string;
+  login: { code: string; url: string } | null;
 };
 export type ModeInfo = {
   mode: "shared" | "single";

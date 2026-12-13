@@ -19,6 +19,13 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mc_backup as cloud          # noqa: E402  (OneDrive backups)
+import mc_onedrive                 # noqa: E402
+
+cloud.bind(globals())     # mc-gate loads this file without registering it in sys.modules
+
 BASE = Path("/srv/mc")              # one folder per world, root-owned
 BACKUP_BASE = Path("/var/backups/mc")
 UNIT_DIR = Path("/etc/systemd/system")
@@ -28,7 +35,9 @@ MAX_RUNNING = 2
 KEEP = {"manual": 10, "auto": 10, "safety": 3}   # backups kept per world, oldest pruned
 STAGING = Path("/srv/mc-staging")   # root-only scratch space for restores
 LOCK_FILE = "/run/mc-gate.lock"     # shared with mc-gate: one change at a time
-BACKUP_RE = re.compile(r"^[a-z0-9-]{1,24}-(\d{8}T\d{6}Z)-(manual|auto|safety)\.tar\.gz$")
+BACKUP_RE = re.compile(
+    r"^[a-z0-9-]{1,24}-(\d{8}T\d{6}Z)-(manual|auto|safety|death|leave|stop)\.tar\.gz$")
+CONSOLE_DIR = Path("/run/mc-console")   # one root-only pipe per world, for save commands
 MODES = ("shared", "single")
 CONFIG_FILE = Path("/etc/mc-launcher/config.json")   # {"mode": "shared" | "single"}
 SHARED_HEAP_MB, SHARED_MEM_MB = 4096, 5120           # per world in shared mode (heap, systemd hard cap)
@@ -75,6 +84,11 @@ SETTINGS = {
     "structures": ("bool", True),
     "cheats": ("bool", False),
     "backup_hours": ("int", 24, 0, 168),
+    "backup_dest": ("choice", "local", ("local", "onedrive")),
+    "backup_versions": ("int", 5, 0, 24),       # OneDrive: older copies kept besides the newest
+    "backup_on_death": ("bool", True),
+    "backup_on_leave": ("bool", True),          # when the last player leaves
+    "backup_on_stop": ("bool", True),
     "max_players": ("int", 20, 1, 50),
     "view_distance": ("int", 10, 3, 32),
     "simulation_distance": ("int", 10, 3, 32),
@@ -112,6 +126,9 @@ def validate_settings(given, hardcore):
         raise ValueError("hardcore worlds must be survival")
     if out["cheats"] and hardcore:
         raise ValueError("cheats are not available in hardcore worlds")
+    if hardcore:                # one copy, no history, and every death is backed up at once
+        out["backup_versions"] = 0
+        out["backup_on_death"] = True
     return out
 
 
@@ -129,15 +146,26 @@ def datapack_files(settings):
         files[f"data/locked/function/{rule}.mcfunction"] = f"gamerule {rule} {str(v).lower()}\n"
     apply = json.dumps(
         {"values": [{"id": f"locked:{n}", "required": False} for n in (*rules, "announce")]})
+    watch = []
+    if settings.get("backup_dest") == "onedrive" and settings.get("backup_on_death"):
+        # announce every death in the server log, where the backup service sees it
+        watch = ["locked:death_setup"]
+        files["data/locked/function/death_setup.mcfunction"] = (
+            "scoreboard objectives add mcpanel_death deathCount\n")
+        files["data/locked/function/death_tick.mcfunction"] = (
+            "execute as @a[scores={mcpanel_death=1..}] run say Saving the world (mcpanel-death)\n"
+            "scoreboard players set @a[scores={mcpanel_death=1..}] mcpanel_death 0\n")
+        files["data/minecraft/tags/function/tick.json"] = json.dumps({"values": ["locked:death_tick"]})
     if not settings["cheats"]:
-        files["data/minecraft/tags/function/load.json"] = apply      # re-applied on every start
+        values = json.loads(apply)["values"] + watch
+        files["data/minecraft/tags/function/load.json"] = json.dumps({"values": values})
         return files
     # cheat worlds: apply once, so game rules changed by command survive a restart
     files["data/locked/tags/function/rules.json"] = apply
     files["data/locked/function/first.mcfunction"] = (
         "execute unless data storage locked:state {done:1b} run function #locked:rules\n"
         "data modify storage locked:state done set value 1b\n")
-    files["data/minecraft/tags/function/load.json"] = json.dumps({"values": ["locked:first"]})
+    files["data/minecraft/tags/function/load.json"] = json.dumps({"values": ["locked:first", *watch]})
     return files
 
 
@@ -447,12 +475,53 @@ def firewall_close(port):
         iptables_persist()
 
 
+def socket_name(name):
+    return f"mc-{valid_name(name)}.socket"
+
+
+def render_socket(name):
+    return f"""[Unit]
+Description=Console of Minecraft world {name}
+
+[Socket]
+ListenFIFO={CONSOLE_DIR / name}
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=true
+"""
+
+
+def console_send(name, command):
+    """Type a fixed command into a running server. False if it has no console."""
+    try:
+        fd = os.open(CONSOLE_DIR / valid_name(name), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        os.write(fd, f"{command}\n".encode())
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def write_units(name, user, wdir):
+    (UNIT_DIR / socket_name(name)).write_text(render_socket(name))
+    (UNIT_DIR / unit_name(name)).write_text(render_unit(name, user, wdir))
+
+
 def teardown(name, user, port):
     """Best-effort removal of everything a world owns. Used by rollback and delete."""
     wdir = world_dir(name)
     unit = unit_name(name)
     subprocess.run(["systemctl", "disable", "--now", unit], capture_output=True)
     (UNIT_DIR / unit).unlink(missing_ok=True)
+    subprocess.run(["systemctl", "stop", socket_name(name)], capture_output=True)
+    (UNIT_DIR / socket_name(name)).unlink(missing_ok=True)
+    cloud.forget(name)
     subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
     subprocess.run(["systemctl", "reset-failed", unit], capture_output=True)
     if port:
@@ -499,8 +568,9 @@ def render_unit(name, user, wdir):
     heap, mem_max = limits()
     return f"""[Unit]
 Description=Minecraft world {name}
-After=network-online.target
+After=network-online.target {socket_name(name)}
 Wants=network-online.target
+Requires={socket_name(name)}
 
 [Service]
 Type=simple
@@ -509,7 +579,10 @@ Group={user}
 WorkingDirectory={wdir}
 ExecStartPre=+{LAUNCHER} autotune {name}
 ExecStart={JAVA} -Xms1G -Xmx{heap}M -jar server.jar --nogui
-StandardInput=null
+Sockets={socket_name(name)}
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
 SuccessExitStatus=0 143
 Restart=on-failure
 RestartSec=10
@@ -532,7 +605,7 @@ WantedBy=multi-user.target
 """
 
 
-def create_world(args, user, port, info, jar, players):
+def create_world(args, user, port, info, jar, players, world_src=None):
     wdir = world_dir(args.name)
     difficulty = "hard" if args.hardcore else args.difficulty  # vanilla forces hard
     rules = {
@@ -567,8 +640,11 @@ def create_world(args, user, port, info, jar, players):
         for fname in [*files, "server.jar"]:
             os.chmod(wdir / fname, 0o644)           # root-owned, readable by the server
             run("chattr", "+i", str(wdir / fname))  # immutable
+        if world_src:                                   # recovering from a backup
+            shutil.move(str(world_src), str(wdir / "world"))
+            chown_tree(wdir / "world", user)
         install_datapack(wdir, user, args.settings)
-        (UNIT_DIR / unit_name(args.name)).write_text(render_unit(args.name, user, wdir))
+        write_units(args.name, user, wdir)
         run("systemctl", "daemon-reload")
         firewall_open(port)
         run("systemctl", "enable", "--now", unit_name(args.name))
@@ -619,6 +695,8 @@ def cmd_restart(name):
 
 def list_backups(name):
     """Newest first."""
+    if cloud.uses_onedrive(name):
+        return cloud.listing(name)
     out = []
     for f in backup_dir(name).glob(f"{name}-*.tar.gz"):
         m = BACKUP_RE.fullmatch(f.name)
@@ -682,6 +760,9 @@ def verify_backup(path):
 
 def snapshot(name, kind):
     """Write and verify a tar.gz of the world. The server must already be stopped."""
+    if cloud.uses_onedrive(name):
+        cloud.stage(name, kind)              # queued for upload, nothing is kept here
+        return None
     wdir = world_dir(name)
     if not (wdir / "world" / "level.dat").is_file():
         raise RuntimeError("nothing to back up yet: the world has not been generated")
@@ -723,6 +804,10 @@ def snapshot(name, kind):
 def cmd_backup(name, kind="manual"):
     if not read_rules(name).get("allow_backups"):
         die("backups are not enabled for this world")
+    if cloud.uses_onedrive(name):
+        meta = cloud.backup_now(name, kind)
+        print(f"copy taken ({meta['size'] // 1024} KB), uploading to OneDrive")
+        return
     was_running = is_running(name)
     if was_running:
         run("systemctl", "stop", unit_name(name))   # consistent copy, no console needed
@@ -743,42 +828,52 @@ def chown_tree(root, user):
 def cmd_restore(name, backup):
     """Put the world folder back. Settings, player list and rules stay as they are now."""
     rules = read_rules(name)
-    if rules.get("hardcore"):
+    remote = cloud.uses_onedrive(name)
+    hardcore = bool(rules.get("hardcore"))
+    if hardcore and not remote:
         die("hardcore worlds cannot be restored: it would bring dead players back")
     if not rules.get("allow_backups"):
         die("backups are not enabled for this world")
     if backup not in [b["file"] for b in list_backups(name)]:
         die("no such backup")
-    source = backup_dir(name) / backup
-    try:
-        verify_backup(source)
-    except (OSError, EOFError, tarfile.TarError, RuntimeError) as e:
-        die(f"backup is damaged, nothing was changed: {e}")
 
     wdir = world_dir(name)
     stage = STAGING / name
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(mode=0o700, parents=True)
-    was_running = is_running(name)
-    if was_running:
-        run("systemctl", "stop", unit_name(name))
+    was_running = False
     try:
+        if remote:
+            source = stage / "download.tar.gz"
+            cloud.fetch(name, backup, source)        # refuses anything we did not upload
+        else:
+            source = backup_dir(name) / backup
+        try:
+            verify_backup(source)
+        except (OSError, EOFError, tarfile.TarError, RuntimeError) as e:
+            die(f"backup is damaged, nothing was changed: {e}")
+        was_running = is_running(name)
+        if was_running:
+            run("systemctl", "stop", unit_name(name))
         # unpack first: the safety backup below may prune the file being restored
         with tarfile.open(source, "r:gz") as tar:
             members = [m for m in tar if m.name.split("/")[0] == "world"
                        and m.name.split("/")[1:2] != ["datapacks"]]
             tar.extractall(stage, members=members, filter="data")
-        snapshot(name, "safety")                       # so a restore can be undone
+        if not (hardcore or (remote and cloud.damaged(name))):
+            snapshot(name, "safety")                   # so a restore can be undone
         user = f"mc-{name}"
         chown_tree(stage / "world", user)
-        install_datapack(stage, user, validate_settings(rules.get("settings", {}), False))
+        install_datapack(stage, user, validate_settings(rules.get("settings", {}), hardcore))
         live, old = wdir / "world", stage / "old"
         subprocess.run(["chattr", "-R", "-i", str(live / "datapacks")], capture_output=True)
-        os.rename(live, old)
+        if live.exists():
+            os.rename(live, old)
         try:
             os.rename(stage / "world", live)
         except BaseException:
-            os.rename(old, live)
+            if old.exists():
+                os.rename(old, live)
             raise
     finally:
         subprocess.run(["chattr", "-R", "+i", str(wdir / "world" / "datapacks")],
@@ -1115,7 +1210,7 @@ def cmd_autotune(name):
 def rewrite_units():
     """Regenerate every world's service file from the current mode (also upgrades old worlds)."""
     for n in world_names():
-        (UNIT_DIR / unit_name(n)).write_text(render_unit(n, f"mc-{n}", world_dir(n)))
+        write_units(n, f"mc-{n}", world_dir(n))
     run("systemctl", "daemon-reload")
 
 def cmd_mode(single_name, maximize):
@@ -1198,6 +1293,8 @@ def auto_backup(name):
     hours = rules.get("settings", {}).get("backup_hours", 0)
     if not rules.get("allow_backups") or not hours or not is_running(name):
         return
+    if cloud.uses_onedrive(name):
+        return                                  # handled by the mc-backupd service
     online = players_online(rules.get("port"))
     if online is None:
         return
@@ -1351,8 +1448,47 @@ def cmd_delete(name, yes):
         die("refusing to delete a symlink")
     if not yes and input(f"type '{name}' to delete this world permanently: ") != name:
         die("aborted")
+    remote = cloud.uses_onedrive(name)
     teardown(name, f"mc-{name}", read_rules(name).get("port"))
+    if remote:
+        cloud.queue_wipe(name)          # overwritten and history removed by mc-backupd
     print(f"deleted {name}")
+
+
+def cmd_recover(name):
+    """For a rebuilt machine: recreate a world from its OneDrive backup. Root terminal only,
+    so it is impossible once the machine is locked down."""
+    if world_dir(name).exists():
+        die("a world with this name already exists here")
+    drive = cloud.drive()
+    if not drive.linked():
+        die("link OneDrive first: sudo mc-world onedrive-link")
+    item = drive.find(cloud.remote_path(name))
+    if not item or item.get("size", 0) <= len(mc_onedrive.PLACEHOLDER):
+        die("OneDrive holds no backup for this name")
+    with tempfile.TemporaryDirectory(dir=BASE.parent) as tmp:
+        tmp = Path(tmp)
+        source = tmp / "backup.tar.gz"
+        drive.download(item["id"], drive.versions(item["id"])[0]["id"], source)
+        verify_backup(source)
+        with tarfile.open(source, "r:gz") as tar:
+            members = [m for m in tar if m.name == "rules.json" or (
+                m.name.split("/")[0] == "world" and m.name.split("/")[1:2] != ["datapacks"])]
+            tar.extractall(tmp, members=members, filter="data")
+        rules = json.loads((tmp / "rules.json").read_text())
+        args = argparse.Namespace(
+            name=name, difficulty=rules["difficulty"], hardcore=rules["hardcore"],
+            access=rules["access"], open=rules["open"], no_updates=not rules["allow_updates"],
+            backups=True, settings=validate_settings(rules["settings"], rules["hardcore"]))
+        players = [lookup_player(p) for p in rules["players"]]
+        port = pick_port()
+        jar = tmp / "server.jar"
+        info = latest_release()
+        if java_major() < info["java"]:
+            die(f"java {info['java']}+ required, found {java_major()}")
+        download_jar(info, jar)
+        cloud.update(name, cursor=cloud.journal_tail())
+        create_world(args, f"mc-{name}", port, info, jar, players, world_src=tmp / "world")
 
 
 # ---------- CLI ----------
@@ -1389,6 +1525,10 @@ def build_parser():
     rs.add_argument("name")
     rs.add_argument("backup")
     sub.add_parser("autobackup")
+    sub.add_parser("backupd")               # the OneDrive backup service
+    sub.add_parser("onedrive-link")
+    sub.add_parser("upgrade-units")
+    sub.add_parser("recover").add_argument("name")
     sub.add_parser("sample")
     md = sub.add_parser("mode")
     mm = md.add_mutually_exclusive_group(required=True)
@@ -1417,6 +1557,19 @@ def main():
     if args.cmd == "autobackup":
         cmd_autobackup()
         return
+    if args.cmd == "backupd":
+        cloud.daemon()
+        return
+    if args.cmd == "onedrive-link":
+        drive = cloud.drive()
+        if not drive.linked():
+            mc_onedrive.link_interactive(drive)
+        drive.ensure_folder(mc_onedrive.ROOT_FOLDER)
+        print(f'OneDrive folder "{mc_onedrive.ROOT_FOLDER}" is ready')
+        return
+    if args.cmd == "upgrade-units":
+        rewrite_units()
+        return
     if args.cmd == "sample":
         cmd_sample()
         return
@@ -1427,6 +1580,10 @@ def main():
         return
 
     valid_name(args.name)
+
+    if args.cmd == "recover":
+        cmd_recover(args.name)
+        return
 
     if args.cmd == "create":
         if world_dir(args.name).exists():
@@ -1441,8 +1598,8 @@ def main():
             args.settings = validate_settings(json.loads(args.settings), args.hardcore)
         except ValueError as e:
             die(str(e))
-        if args.hardcore and args.backups:
-            die("hardcore worlds cannot be restored, so they have no backups")
+        if args.hardcore and args.backups and args.settings["backup_dest"] != "onedrive":
+            die("hardcore backups are only possible with OneDrive")
         if not args.players and not args.open:
             die("at least one player required")
         if args.open and args.access != "flex":
@@ -1460,6 +1617,8 @@ def main():
                 download_jar(info, jar)
             except (OSError, KeyError, StopIteration, ValueError) as e:
                 die(f"mojang download failed: {e}")
+            if args.backups and args.settings["backup_dest"] == "onedrive":
+                cloud.prepare(args.name)
             create_world(args, user, port, info, jar, players)
         return
 
@@ -1497,5 +1656,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except RuntimeError as e:
+    except (RuntimeError, mc_onedrive.GraphError, mc_onedrive.NotLinked) as e:
         die(str(e))

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { DEFAULTS, FIELDS, LOCKED_GROUPS, PRESETS, PRESET_BLURBS, TUNABLE_KEYS, type Field, type Settings, type Value } from "@/lib/settings";
+import { BACKUP_KEYS, DEFAULTS, FIELDS, LOCKED_GROUPS, PRESETS, PRESET_BLURBS, TUNABLE_KEYS, type Field, type Settings, type Value } from "@/lib/settings";
 import { changedSettings, type Access, type ModeInfo, type Run } from "./client";
 import { ChipInput, SettingField } from "./ui";
 
@@ -51,19 +51,33 @@ export default function NewWorld({ info, running, busy, run, onDone, onCancel }:
   const setting = (k: string, v: Value) => setF((p) => ({ ...p, settings: { ...p.settings, [k]: v } }));
   const errors = stepErrors(step, f);
   const full = running >= info.max_running;
+  const cloud = f.settings.backup_dest === "onedrive";
+  const backups: "off" | "local" | "onedrive" = !f.allow_backups ? "off" : cloud ? "onedrive" : f.hardcore ? "off" : "local";
+
+  function chooseBackups(where: string) {
+    setF((p) => ({
+      ...p, allow_backups: where !== "off",
+      settings: {
+        ...p.settings,
+        backup_dest: where === "off" ? p.settings.backup_dest : where,
+        backup_hours: where === "onedrive" ? 1 : where === "local" ? 24 : p.settings.backup_hours,
+      },
+    }));
+  }
 
   function applyPreset(label: string) {
     const p = PRESETS.find((x) => x.label === label)!;
     setPreset(label);
     setF((prev) => ({
       ...prev, difficulty: p.difficulty, hardcore: p.hardcore,
-      allow_backups: p.hardcore ? false : prev.allow_backups, settings: { ...DEFAULTS, ...p.settings },
+      allow_backups: prev.allow_backups && (!p.hardcore || prev.settings.backup_dest === "onedrive"),
+      settings: { ...DEFAULTS, ...p.settings, ...Object.fromEntries(BACKUP_KEYS.map((k) => [k, prev.settings[k]])) },
     }));
   }
 
   function setHardcore(on: boolean) {
     setF((p) => ({
-      ...p, hardcore: on, allow_backups: on ? false : p.allow_backups,
+      ...p, hardcore: on, allow_backups: p.allow_backups && (!on || p.settings.backup_dest === "onedrive"),
       settings: on ? { ...p.settings, gamemode: "survival", cheats: false } : p.settings,
     }));
   }
@@ -76,7 +90,8 @@ export default function NewWorld({ info, running, busy, run, onDone, onCancel }:
       rules: {
         difficulty: f.hardcore ? "hard" : f.difficulty, hardcore: f.hardcore, players: f.players, access: f.access,
         open: f.access === "flex" && f.open, allow_updates: f.allow_updates,
-        allow_backups: f.allow_backups && !f.hardcore, settings: f.settings,
+        allow_backups: backups !== "off",
+        settings: f.hardcore ? { ...f.settings, backup_versions: 0, backup_on_death: true } : f.settings,
       },
     });
     setCreating(false);
@@ -84,7 +99,7 @@ export default function NewWorld({ info, running, busy, run, onDone, onCancel }:
   }
 
   const lockedRules = changedSettings(Object.fromEntries(
-    Object.entries(f.settings).filter(([k]) => !TUNABLE_KEYS.includes(k) && !["gamemode", "cheats", "backup_hours"].includes(k))));
+    Object.entries(f.settings).filter(([k]) => !TUNABLE_KEYS.includes(k) && !BACKUP_KEYS.includes(k) && !["gamemode", "cheats"].includes(k))));
 
   return (
     <div className="wizard">
@@ -145,7 +160,7 @@ export default function NewWorld({ info, running, busy, run, onDone, onCancel }:
                 <span className="track" aria-hidden />
                 <span className="switch-text">
                   Hardcore
-                  <small>One life. Dead players stay spectators and can’t be revived. Turns off cheats and backups.</small>
+                  <small>One life. Dead players stay spectators and can’t be revived. Turns off cheats.</small>
                 </span>
               </label>
               <SettingField field={FIELD("cheats")} value={f.settings.cheats} disabled={f.hardcore}
@@ -156,19 +171,42 @@ export default function NewWorld({ info, running, busy, run, onDone, onCancel }:
                 <span className="track" aria-hidden />
                 <span className="switch-text">Allow Minecraft updates<small>You can update the server from the panel. Turn off to stay on today’s version.</small></span>
               </label>
-              <label className={`switch${f.hardcore ? " is-disabled" : ""}`}>
-                <input type="checkbox" role="switch" checked={f.allow_backups && !f.hardcore} disabled={f.hardcore}
-                  onChange={(e) => set({ allow_backups: e.target.checked })} />
-                <span className="track" aria-hidden />
-                <span className="switch-text">
-                  Allow backups and restore
-                  <small>{f.hardcore ? "Not available in hardcore: restoring would bring dead players back." : "Needed for the Backups tab. Backups are stored on the same disk."}</small>
-                </span>
-              </label>
-              {f.allow_backups && !f.hardcore && (
-                <div className="fields"><SettingField field={FIELD("backup_hours")} value={f.settings.backup_hours} onChange={(v) => setting("backup_hours", v)} /></div>
-              )}
             </div>
+            <h3>Backups</h3>
+            <label className="field">
+              <span className="field-label">How backups are managed</span>
+              <select value={backups} onChange={(e) => chooseBackups(e.target.value)}>
+                <option value="off">No backups</option>
+                {!f.hardcore && <option value="local">On this server</option>}
+                <option value="onedrive">OneDrive, one file per world</option>
+              </select>
+              <small>
+                {backups === "onedrive"
+                  ? f.hardcore
+                    ? "One copy with no history. It can only be restored if the world files are damaged."
+                    : "Uploaded while the world keeps running. Link OneDrive on the main page first."
+                  : backups === "local"
+                    ? "Kept on the same disk as the server. The world stops for a moment while it is copied."
+                    : f.hardcore ? "Hardcore worlds can only be backed up to OneDrive." : "Nothing is backed up."}
+              </small>
+            </label>
+            {backups !== "off" && (
+              <div className="fields">
+                <SettingField field={FIELD("backup_hours")} value={f.settings.backup_hours} onChange={(v) => setting("backup_hours", v)} />
+                {backups === "onedrive" && (
+                  <>
+                    <SettingField field={FIELD("backup_versions")} value={f.hardcore ? 0 : f.settings.backup_versions}
+                      disabled={f.hardcore} note={f.hardcore ? "Always 0 in hardcore." : undefined}
+                      onChange={(v) => setting("backup_versions", v)} />
+                    <SettingField field={FIELD("backup_on_death")} value={f.hardcore || f.settings.backup_on_death}
+                      disabled={f.hardcore} note={f.hardcore ? "Always on in hardcore." : undefined}
+                      onChange={(v) => setting("backup_on_death", v)} />
+                    <SettingField field={FIELD("backup_on_leave")} value={f.settings.backup_on_leave} onChange={(v) => setting("backup_on_leave", v)} />
+                    <SettingField field={FIELD("backup_on_stop")} value={f.settings.backup_on_stop} onChange={(v) => setting("backup_on_stop", v)} />
+                  </>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -228,7 +266,19 @@ export default function NewWorld({ info, running, busy, run, onDone, onCancel }:
               <dt>Access</dt><dd>{ACCESS.find((a) => a.value === f.access)!.label}{f.access === "flex" && f.open ? ", starts open" : ""}</dd>
               <dt>Players</dt><dd>{f.players.join(", ") || "none"}</dd>
               <dt>Updates</dt><dd>{f.allow_updates ? "Allowed" : "Off"}</dd>
-              <dt>Backups</dt><dd>{f.allow_backups && !f.hardcore ? `Allowed, every ${f.settings.backup_hours || "no"} hours` : "Off"}</dd>
+              <dt>Backups</dt>
+              <dd>
+                {backups === "off" ? "Off" : [
+                  backups === "onedrive" ? "OneDrive" : "On this server",
+                  f.settings.backup_hours ? `every ${f.settings.backup_hours} h` : "no timer",
+                  ...(backups === "onedrive" ? [
+                    `${f.hardcore ? 0 : f.settings.backup_versions} older versions`,
+                    f.hardcore || f.settings.backup_on_death ? "on death" : "",
+                    f.settings.backup_on_leave ? "when everyone leaves" : "",
+                    f.settings.backup_on_stop ? "on stop" : "",
+                  ] : []),
+                ].filter(Boolean).join(", ")}
+              </dd>
             </dl>
             {lockedRules.length > 0 && (
               <details open><summary>{lockedRules.length} other rules differ from vanilla</summary><ul className="plain">{lockedRules.map((l) => <li key={l}>{l}</li>)}</ul></details>
