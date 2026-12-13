@@ -7,6 +7,7 @@ export const dynamic = "force-dynamic";
 const NAME = "[a-z0-9-]{1,24}";
 const GET_ROUTES = [
   /^worlds$/,
+  /^onedrive$/,
   new RegExp(`^worlds/${NAME}$`),
   new RegExp(`^worlds/${NAME}/logs$`),
   new RegExp(`^worlds/${NAME}/report$`),
@@ -71,6 +72,7 @@ export async function POST(req: Request, { params }: Ctx) {
   const path = (await params).path.join("/");
   const raw = await req.json().catch(() => ({}));
   const body = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+  if (path === "onedrive/login") return call("POST", path, {});
   if (path === "worlds") return call("POST", path, { name: body.name, rules: body.rules });
   if (path === "mode") return call("POST", path, { mode: body.mode, name: body.name, maximize: body.maximize });
   const m = POST_WORLD.exec(path);

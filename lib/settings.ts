@@ -32,7 +32,14 @@ export const GROUPS: { title: string; fields: Field[] }[] = [
   },
   {
     title: "Backups",
-    fields: [int("backup_hours", "Automatic backup every (hours, 0 = manual only)", 24, 0, 168)],
+    fields: [
+      { key: "backup_dest", label: "Where backups are kept", type: "choice", def: "local", options: ["local", "onedrive"] },
+      int("backup_hours", "Automatic backup every (hours, 0 = no timer)", 24, 0, 168),
+      int("backup_versions", "Older versions to keep in OneDrive", 5, 0, 24),
+      bool("backup_on_death", "Back up the moment someone dies"),
+      bool("backup_on_leave", "Back up when the last player leaves"),
+      bool("backup_on_stop", "Back up when the world stops"),
+    ],
   },
   {
     title: "World generation",
@@ -110,7 +117,7 @@ export const PRESETS: { label: string; difficulty: string; hardcore: boolean; se
 
 export const PRESET_BLURBS: Record<string, string> = {
   "Vanilla survival": "Normal difficulty, default rules.",
-  Hardcore: "One life. Dead players stay spectators. No backups.",
+  Hardcore: "One life. Dead players stay spectators.",
   "Creative build": "Flat, peaceful, no mobs, commands on.",
   Chill: "Easy, keep inventory, no PvP.",
   "Survival with cheats": "Normal survival where listed players can run commands.",
@@ -127,7 +134,8 @@ export const HINTS: Record<string, string> = {
   motd: "The line under the server name in the multiplayer list.",
   auto_view: "At every start the server sets the view distance from what it has measured. Raises it by at most 2 per start.",
   auto_view_max: "Auto view distance never goes above this.",
-  backup_hours: "How often to back up, but only if someone played since the last one. 0 means manual only.",
+  backup_hours: "Only if someone played since the last one. 0 turns the timer off.",
+  backup_versions: "Besides the newest. 0 keeps a single copy with no history.",
   seed: "Leave blank for a random world.",
   players_sleeping_percentage: "Share of players that must be in bed to skip the night.",
   random_tick_speed: "Normal is 3. Higher makes crops and trees grow faster and costs CPU.",
@@ -135,5 +143,6 @@ export const HINTS: Record<string, string> = {
 };
 
 // Locked-at-creation settings that have no special place in the new-world flow.
-const SPECIAL = new Set(["gamemode", "cheats", "backup_hours", ...TUNABLE_KEYS]);
+export const BACKUP_KEYS = GROUPS.find((g) => g.title === "Backups")!.fields.map((f) => f.key);
+const SPECIAL = new Set(["gamemode", "cheats", ...BACKUP_KEYS, ...TUNABLE_KEYS]);
 export const LOCKED_GROUPS = GROUPS.map((g) => ({ ...g, fields: g.fields.filter((f) => !SPECIAL.has(f.key)) })).filter((g) => g.fields.length > 0);

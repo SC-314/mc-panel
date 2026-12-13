@@ -14,9 +14,12 @@ safe_root_file() {
 echo "== preflight (nothing changed yet) =="
 systemctl is-active --quiet mc-api || die "mc-api is not running"
 systemctl is-active --quiet caddy || die "caddy is not running"
+systemctl is-active --quiet mc-backupd || die "mc-backupd (OneDrive backups) is not running"
+[ -s /var/lib/mc-backup/token.json ] || die "OneDrive is not linked: sudo /opt/mc-launcher/mc-world onedrive-link"
 [ -s /etc/mc-api/key ] || die "/etc/mc-api/key missing"
 for p in /opt /opt/mc-launcher /opt/mc-launcher/mc-world /opt/mc-launcher/mc-gate \
-         /opt/mc-launcher/mc_api.py /etc/sudoers.d/mc-api /usr/local/bin; do
+         /opt/mc-launcher/mc_api.py /opt/mc-launcher/mc_backup.py /opt/mc-launcher/mc_onedrive.py \
+         /etc/sudoers.d/mc-api /usr/local/bin; do
   safe_root_file "$p" || die "$p must be root-owned and not group/other-writable"
 done
 if grep -E '^[[:space:]]*[A-Za-z0-9_%+-]+[[:space:]]+[A-Za-z0-9_.,*-]+[[:space:]]*=' /etc/sudoers \

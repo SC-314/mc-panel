@@ -189,6 +189,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True})
         if u.path == "/v1/worlds":
             return self.relay({"action": "list"})
+        if u.path == "/v1/onedrive":
+            return self.relay({"action": "onedrive_status"})
         m = JOB_RE.match(u.path)
         if m:
             with JOBS_LOCK:
@@ -217,6 +219,8 @@ class Handler(BaseHTTPRequestHandler):
         if body is None:
             return
         req = None
+        if path == "/v1/onedrive/login":
+            return self.relay({"action": "onedrive_login"})
         if path == "/v1/mode":
             req = {"action": "mode", "mode": body.get("mode"), "name": body.get("name"),
                    "maximize": body.get("maximize", True)}

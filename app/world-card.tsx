@@ -99,7 +99,7 @@ function Overview({ w, info, busy, run, ask }: { w: World; info: ModeInfo; busy:
         <dt>Running for</dt><dd>{fmtUptime(w.uptime_s)}</dd>
         <dt>Memory in use</dt>
         <dd>{w.memory_mb === null ? "-" : `${gb(w.memory_mb)} of ${gb(info.heap_mb)}`} <span className="muted">(includes file cache)</span></dd>
-        <dt>Last backup</dt><dd>{w.allow_backups ? fmtDate(w.last_backup) : w.hardcore ? "none: hardcore worlds can’t be restored" : "backups are off"}</dd>
+        <dt>Last backup</dt><dd>{w.allow_backups ? fmtDate(w.last_backup) : "backups are off"}</dd>
       </dl>
       {custom.length > 0 && (
         <details>
@@ -116,7 +116,10 @@ function Overview({ w, info, busy, run, ask }: { w: World; info: ModeInfo; busy:
       <div className="danger-zone">
         <div>
           <strong>Delete this world</strong>
-          <p className="muted">Removes the world, its backups and its usage history. This can’t be undone.</p>
+          <p className="muted">
+            Removes the world, its backups and its usage history. This can’t be undone.
+            {w.cloud && " Its OneDrive file is overwritten and the old versions are removed."}
+          </p>
         </div>
         <button className="btn danger" disabled={busy} onClick={async () => {
           if (await ask({
@@ -296,7 +299,7 @@ function Backups({ w, busy, run, ask }: { w: World; busy: boolean; run: Run; ask
       title: `Restore ${w.name} to ${fmtStamp(b.stamp)}?`, confirm: "Restore", danger: true,
       body: (
         <>
-          <p>Everything since then is replaced. The current world is saved as a safety backup first, so you can undo this.</p>
+          <p>Everything since then is replaced.{!w.hardcore && " If the current world is readable it is saved as a safety backup first."}</p>
           {isUp(w) && <p>Everyone online is kicked.</p>}
         </>
       ),
@@ -307,9 +310,14 @@ function Backups({ w, busy, run, ask }: { w: World; busy: boolean; run: Run; ask
       <div className="row-actions">
         <button className="btn primary" disabled={busy} onClick={() => run(`backup ${w.name}`, `worlds/${w.name}/backup`)}>Back up now</button>
         <span className="muted">
-          {isUp(w) ? "The world stops for a moment while it is copied. " : ""}Backups are kept on the same disk as the server.
+          {w.cloud
+            ? `Uploaded to OneDrive. ${w.cloud.versions ? `Keeps ${w.cloud.versions} older versions.` : "A single copy, no history."}`
+            : `${isUp(w) ? "The world stops for a moment while it is copied. " : ""}Backups are kept on the same disk as the server.`}
         </span>
       </div>
+      {w.cloud?.pending && <p className="muted">A copy is uploading to OneDrive…</p>}
+      {w.cloud?.error && <p className="error">{w.cloud.error}</p>}
+      {w.cloud?.restore_blocked && (w.backups?.length ?? 0) > 0 && <p className="muted">Restore is off: {w.cloud.restore_blocked}.</p>}
       {(w.backups?.length ?? 0) === 0 ? (
         <p className="muted">No backups yet.</p>
       ) : (
@@ -317,7 +325,7 @@ function Backups({ w, busy, run, ask }: { w: World; busy: boolean; run: Run; ask
           {w.backups?.map((b) => (
             <li key={b.file}>
               <span>{fmtStamp(b.stamp)} <span className="muted">({b.kind}, {(b.size / 1048576).toFixed(1)} MB)</span></span>
-              <button className="btn small" disabled={busy} onClick={() => restore(b)}>Restore</button>
+              <button className="btn small" disabled={busy || !!w.cloud?.restore_blocked} onClick={() => restore(b)}>Restore</button>
             </li>
           ))}
         </ul>

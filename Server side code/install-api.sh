@@ -4,7 +4,7 @@ set -euo pipefail
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root: sudo ./install-api.sh" >&2; exit 1; }
 cd "$(dirname "$(readlink -f "$0")")"
-for f in mc-world mc-gate mc_api.py; do
+for f in mc-world mc-gate mc_api.py mc_backup.py mc_onedrive.py; do
   [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
 done
 . /etc/os-release
@@ -26,7 +26,7 @@ id mc-api >/dev/null 2>&1 || useradd --system --user-group --no-create-home \
   --shell /usr/sbin/nologin mc-api
 install -d -m 0755 -o root -g root /opt/mc-launcher
 install -m 0755 -o root -g root mc-world mc-gate /opt/mc-launcher/
-install -m 0644 -o root -g root mc_api.py /opt/mc-launcher/mc_api.py
+install -m 0644 -o root -g root mc_api.py mc_backup.py mc_onedrive.py /opt/mc-launcher/
 
 install -d -m 0750 -o root -g mc-api /etc/mc-api
 NEWKEY=""
@@ -92,6 +92,26 @@ EOF
 systemctl daemon-reload
 systemctl enable --now mc-backup.timer >/dev/null 2>&1
 systemctl is-active --quiet mc-backup.timer || { echo "backup timer failed to start" >&2; exit 1; }
+
+echo "== OneDrive backup service =="
+install -d -m 0700 -o root -g root /var/lib/mc-backup
+cat > /etc/systemd/system/mc-backupd.service <<'EOF'
+[Unit]
+Description=Minecraft OneDrive backups
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=/opt/mc-launcher/mc-world backupd
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable mc-backupd >/dev/null 2>&1
+systemctl restart mc-backupd
+# existing worlds get their console pipe the next time they restart
+/opt/mc-launcher/mc-world upgrade-units
 
 echo "== usage sampling =="
 # One reading a minute per running world: players, memory, CPU. Feeds the report and auto mode.
@@ -184,4 +204,10 @@ if [ -n "$NEWKEY" ]; then
   echo "      copy it into a password manager now; it goes into Vercel in step 2 of the README"
 else
   echo "KEY:  unchanged (sudo cat /etc/mc-api/key)"
+fi
+
+echo
+echo "== link OneDrive =="
+if ! /opt/mc-launcher/mc-world onedrive-link; then
+  echo "OneDrive not linked. Run later: sudo /opt/mc-launcher/mc-world onedrive-link"
 fi
